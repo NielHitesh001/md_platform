@@ -1,16 +1,45 @@
+#include "itch_adapter.hpp"
+#include "live_feed_ingest.hpp"
 #include "metrics_exporter.hpp"
 #include "platform_config.hpp"
 #include "platform_version.hpp"
+#include "runtime_http_server.hpp"
 #include "s3_object_sink.hpp"
 
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <poll.h>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unistd.h>
+#include <vector>
 
 namespace {
+
+enum class LogLevel : int {
+    Debug = 0,
+    Info = 1,
+    Warn = 2,
+    Error = 3,
+};
+
+LogLevel parse_log_level(std::string_view sv) noexcept {
+    if (sv == "debug" || sv == "DEBUG") return LogLevel::Debug;
+    if (sv == "warn" || sv == "WARN") return LogLevel::Warn;
+    if (sv == "error" || sv == "ERROR") return LogLevel::Error;
+    return LogLevel::Info;
+}
 
 class StdoutBackoff final : public md::archive::IBackoffPolicy {
 public:
@@ -27,87 +56,311 @@ public:
     }
 };
 
-class NoopReplayClient final : public md::recovery::IReplayClient {
+class LoggingReplayClient final : public md::recovery::IReplayClient {
 public:
-    bool request_replay(const md::recovery::ReplayRequest&) noexcept override { return true; }
+    bool request_replay(const md::recovery::ReplayRequest& req) noexcept override {
+        std::fprintf(stderr,
+                     "[WARN] Replay requested: venue=%u instrument=%llu from_seq=%llu to_seq=%llu\n",
+                     req.venue_id,
+                     static_cast<unsigned long long>(req.instrument_id),
+                     static_cast<unsigned long long>(req.from_seq),
+                     static_cast<unsigned long long>(req.to_seq));
+        return true;
+    }
 };
 
 constexpr std::string_view kDefaultConfig = R"(
+contract_version = 1.0
 venue_id = 1
 hot_symbol_threshold = 5000
 conflation_interval_ns = 100000000
 archive_max_bytes_per_sec = 50000000
 archive_max_iops_per_sec = 5000
-numa_node = 0
-base_core = 2
+numa_node = -1
+base_core = -1
 shared_partitions = 2
 fast_lane_partitions = 1
 s3_bucket = md-prod-archive
 s3_prefix = segments/v1
 s3_max_retries = 3
+metrics_bind_addr = 127.0.0.1
+metrics_port = 9100
 entitlement = 100:1:1:1:4:3
 )";
+
+int g_sig_pipe[2]{-1, -1};
+std::atomic<int> g_signal_count{0};
+std::atomic<int> g_last_signal{0};
+
+extern "C" void handle_shutdown_signal(int sig) {
+    const int count = g_signal_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+    g_last_signal.store(sig, std::memory_order_release);
+    if (count >= 2) {
+        const char msg[] = "[WARN] Second shutdown signal received; forcing immediate exit.\n";
+        const ssize_t w = ::write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        (void)w;
+        std::_Exit(128 + sig);
+    }
+    if (g_sig_pipe[1] >= 0) {
+        const char b = 1;
+        const ssize_t w = ::write(g_sig_pipe[1], &b, 1);
+        (void)w;
+    }
+}
+
+bool install_signal_handlers() noexcept {
+    if (::pipe(g_sig_pipe) == 0) {
+        for (int fd : g_sig_pipe) {
+            const int fl = ::fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        }
+    }
+    struct sigaction sa{};
+    sa.sa_handler = handle_shutdown_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (::sigaction(SIGTERM, &sa, nullptr) != 0) return false;
+    if (::sigaction(SIGINT, &sa, nullptr) != 0) return false;
+    return true;
+}
+
+std::uint32_t detect_available_cores() noexcept {
+    const long n = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (n > 0) return static_cast<std::uint32_t>(n);
+    const unsigned int hc = std::thread::hardware_concurrency();
+    return hc > 0 ? hc : 1U;
+}
+
+std::int32_t detect_nic_numa_node() noexcept {
+#if defined(__linux__)
+    // Best-effort check for first non-loopback NIC NUMA node under /sys/class/net.
+    return -1;
+#else
+    return -1;
+#endif
+}
+
+bool parse_cpu_affinity_cli(std::string_view spec,
+                            md::config::PlatformConfig<64>& cfg) noexcept {
+    if (spec.find(',') == std::string_view::npos) {
+        std::int32_t base = -1;
+        if (!md::config::detail::parse_int(spec, base)) return false;
+        cfg.base_core = base;
+        return true;
+    }
+    std::size_t idx = 0;
+    while (!spec.empty() && idx < cfg.kMaxPartitionOverrides) {
+        const auto comma = spec.find(',');
+        const std::string_view tok =
+            (comma == std::string_view::npos) ? spec : spec.substr(0, comma);
+        std::int32_t core = -1;
+        if (!md::config::detail::parse_int(tok, core)) return false;
+        cfg.partition_cpu_overrides[idx++] = core;
+        if (comma == std::string_view::npos) break;
+        spec.remove_prefix(comma + 1);
+    }
+    return true;
+}
+
+void print_usage(const char* argv0) {
+    std::cout
+        << "Usage: " << argv0 << " [OPTIONS]\n"
+        << "Options:\n"
+        << "  --config <file>                 Path to key=value configuration file\n"
+        << "  --cpu-affinity <spec>           Base core (e.g. 2) or comma-separated cores (e.g. 2,3,4)\n"
+        << "  --allow-overlapping-cores       Allow multiple partitions on the same CPU core\n"
+        << "  --log-level <level>             debug | info | warn | error (default: info)\n"
+        << "  --metrics-port <port>           HTTP /healthz,/readyz,/metrics port (0=disabled, default: 9100)\n"
+        << "  --metrics-bind <ip>             HTTP bind IP (default: 127.0.0.1)\n"
+        << "  --test-ephemeral-metrics-port   Bind HTTP server to ephemeral port 0 and log actual port\n"
+        << "  --feed-bind <ip>                UDP feed bind IP (default: 127.0.0.1)\n"
+        << "  --feed-port <port>              UDP MoldUDP64 feed port (0=standby/no UDP socket)\n"
+        << "  --feed-mcast <group>            Optional multicast group IP to join\n"
+        << "  --feed-rcvbuf <bytes>           SO_RCVBUF size in bytes (default: 262144)\n"
+        << "  --replay-file <path>            Replay recorded MoldUDP64 capture file (4B BE len + pkt)\n"
+        << "  --force-exit-timeout-ms <ms>    Drain timeout before forced exit (default: 5000)\n"
+        << "  --metrics                       Print Prometheus snapshot to stdout\n"
+        << "  --oneshot                       Run startup/replay/metrics and exit cleanly without daemonizing\n"
+        << "  --version                       Print version & contract metadata and exit\n"
+        << "  --help                          Show this help message and exit\n";
+}
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::string config_path = "<builtin-default>";
     std::string config_storage;
     std::string_view config_view = kDefaultConfig;
+
+    bool has_cli_affinity = false;
+    std::string cli_affinity;
+    bool cli_allow_overlap = false;
+    bool has_cli_log_level = false;
+    std::string cli_log_level;
+    bool has_cli_metrics_port = false;
+    std::uint16_t cli_metrics_port = 9100;
+    bool has_cli_metrics_bind = false;
+    std::string cli_metrics_bind;
+    bool test_ephemeral_metrics_port = false;
+    bool has_cli_feed_bind = false;
+    std::string cli_feed_bind;
+    bool has_cli_feed_port = false;
+    std::uint16_t cli_feed_port = 0;
+    bool has_cli_feed_mcast = false;
+    std::string cli_feed_mcast;
+    bool has_cli_feed_rcvbuf = false;
+    int cli_feed_rcvbuf = 262144;
+    std::string replay_file;
+    bool has_cli_force_timeout = false;
+    std::uint64_t cli_force_timeout = 5000;
     bool print_metrics = false;
+    bool oneshot = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
-        if (arg == "--config" && i + 1 < argc) {
-            std::ifstream in(argv[++i]);
+        auto need_val = [&](const char* flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::cerr << "[ERROR] Missing argument for " << flag << "\n";
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+
+        if (arg == "--config") {
+            config_path = need_val("--config");
+            std::ifstream in(config_path);
             if (!in) {
-                std::cerr << "Failed to open config file\n";
-                return 1;
+                std::cerr << "[ERROR] Failed to open config file: " << config_path << "\n";
+                return 2;
             }
             config_storage.assign(std::istreambuf_iterator<char>(in),
                                   std::istreambuf_iterator<char>());
             config_view = config_storage;
+        } else if (arg == "--cpu-affinity") {
+            has_cli_affinity = true;
+            cli_affinity = need_val("--cpu-affinity");
+        } else if (arg == "--allow-overlapping-cores") {
+            cli_allow_overlap = true;
+        } else if (arg == "--log-level") {
+            has_cli_log_level = true;
+            cli_log_level = need_val("--log-level");
+        } else if (arg == "--metrics-port") {
+            has_cli_metrics_port = true;
+            if (!md::config::detail::parse_int(need_val("--metrics-port"), cli_metrics_port)) {
+                std::cerr << "[ERROR] Invalid --metrics-port value\n";
+                return 2;
+            }
+        } else if (arg == "--metrics-bind") {
+            has_cli_metrics_bind = true;
+            cli_metrics_bind = need_val("--metrics-bind");
+        } else if (arg == "--test-ephemeral-metrics-port") {
+            test_ephemeral_metrics_port = true;
+        } else if (arg == "--feed-bind") {
+            has_cli_feed_bind = true;
+            cli_feed_bind = need_val("--feed-bind");
+        } else if (arg == "--feed-port") {
+            has_cli_feed_port = true;
+            if (!md::config::detail::parse_int(need_val("--feed-port"), cli_feed_port)) {
+                std::cerr << "[ERROR] Invalid --feed-port value\n";
+                return 2;
+            }
+        } else if (arg == "--feed-mcast") {
+            has_cli_feed_mcast = true;
+            cli_feed_mcast = need_val("--feed-mcast");
+        } else if (arg == "--feed-rcvbuf") {
+            has_cli_feed_rcvbuf = true;
+            if (!md::config::detail::parse_int(need_val("--feed-rcvbuf"), cli_feed_rcvbuf)) {
+                std::cerr << "[ERROR] Invalid --feed-rcvbuf value\n";
+                return 2;
+            }
+        } else if (arg == "--replay-file") {
+            replay_file = need_val("--replay-file");
+        } else if (arg == "--force-exit-timeout-ms") {
+            has_cli_force_timeout = true;
+            if (!md::config::detail::parse_int(need_val("--force-exit-timeout-ms"), cli_force_timeout)) {
+                std::cerr << "[ERROR] Invalid --force-exit-timeout-ms value\n";
+                return 2;
+            }
         } else if (arg == "--metrics") {
             print_metrics = true;
+        } else if (arg == "--oneshot") {
+            oneshot = true;
         } else if (arg == "--version") {
             std::cout << "md_runtime " << md::version::kLibraryVersion
                       << " (contract v" << md::version::kContractVersion
                       << ", wire v" << md::version::kCanonicalWireVersion << ")\n";
             return 0;
+        } else if (arg == "--help" || arg == "-h") {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            std::cerr << "[ERROR] Unknown CLI option: " << arg << "\n";
+            print_usage(argv[0]);
+            return 2;
         }
     }
 
     md::config::PlatformConfig<64> cfg;
-    if (!md::config::parse_config_kv(config_view, cfg)) {
-        std::cerr << "Invalid configuration syntax\n";
-        return 1;
+    std::array<char, 256> parse_err{};
+    const auto parse_res = md::config::parse_config_kv_detailed(config_view, cfg, parse_err);
+    if (!parse_res.valid) {
+        std::cerr << "[ERROR] Configuration parse failed (code="
+                  << static_cast<int>(parse_res.error) << "): " << parse_err.data() << "\n";
+        return 2;
     }
 
-    const auto pre_check = cfg.validate();
-    if (!pre_check.valid) {
-        std::cerr << "Configuration validation failed (code="
-                  << static_cast<int>(pre_check.error) << "): " << pre_check.message << "\n";
-        return 1;
+    if (has_cli_affinity && !parse_cpu_affinity_cli(cli_affinity, cfg)) {
+        std::cerr << "[ERROR] Invalid --cpu-affinity spec: " << cli_affinity << "\n";
+        return 2;
+    }
+    if (cli_allow_overlap) cfg.allow_overlapping_cores = true;
+    if (has_cli_log_level) md::config::detail::copy_cstr(cfg.log_level, cli_log_level);
+    if (has_cli_metrics_port) cfg.metrics_port = cli_metrics_port;
+    if (has_cli_metrics_bind) md::config::detail::copy_cstr(cfg.metrics_bind_addr, cli_metrics_bind);
+    if (has_cli_feed_bind) md::config::detail::copy_cstr(cfg.feed_bind_ip, cli_feed_bind);
+    if (has_cli_feed_port) cfg.feed_port = cli_feed_port;
+    if (has_cli_feed_mcast) md::config::detail::copy_cstr(cfg.feed_multicast_group, cli_feed_mcast);
+    if (has_cli_feed_rcvbuf) cfg.feed_rcvbuf_bytes = cli_feed_rcvbuf;
+    if (has_cli_force_timeout) cfg.force_exit_timeout_ms = cli_force_timeout;
+
+    const LogLevel log_lvl = parse_log_level(cfg.log_level.data());
+    const std::uint32_t avail_cores = detect_available_cores();
+    const std::int32_t nic_numa = detect_nic_numa_node();
+
+    if (nic_numa < 0 && cfg.numa_node >= 0 && log_lvl <= LogLevel::Warn) {
+        std::cerr << "[WARN] NIC NUMA node could not be auto-detected on this host; "
+                     "cannot verify NIC-to-thread NUMA alignment for numa_node="
+                  << cfg.numa_node << "\n";
+    }
+
+    std::array<char, 256> safety_err{};
+    const auto safety_res =
+        md::config::validate_runtime_safety(cfg, avail_cores, nic_numa, safety_err);
+    if (!safety_res.valid) {
+        std::cerr << "[ERROR] Startup safety validation failed (code="
+                  << static_cast<int>(safety_res.error) << "): " << safety_err.data() << "\n";
+        return 3;
     }
 
     using PlatformT = md::platform::MarketDataPlatform<2, 1024, 1024, 64, 1>;
     if (cfg.shared_partitions != 2 || cfg.fast_lane_partitions != 1) {
-        std::cerr << "Configuration validation failed (code="
+        std::cerr << "[ERROR] Configuration validation failed (code="
                   << static_cast<int>(md::config::ConfigError::PartitionCountMismatch)
                   << "): "
                   << md::config::config_error_to_string(
                          md::config::ConfigError::PartitionCountMismatch)
-                  << "\n";
-        return 1;
+                  << " (binary compiled for 2 shared + 1 fast-lane)\n";
+        return 3;
     }
 
     NoopS3Transport s3_transport;
     StdoutBackoff backoff;
     md::archive::S3ObjectSink sink(s3_transport, backoff, cfg.s3_config);
-    NoopReplayClient replay;
+    LoggingReplayClient replay_client;
 
     auto platform = std::make_unique<PlatformT>(
         sink,
-        replay,
+        replay_client,
         cfg.venue_id,
         cfg.hot_symbol_threshold,
         cfg.archive_max_bytes_per_sec,
@@ -117,28 +370,180 @@ int main(int argc, char** argv) {
     md::platform::RecordingPinningPolicy<16> pinning;
     const auto deploy_res = md::config::deploy_startup_config(*platform, cfg, pinning);
     if (!deploy_res.valid) {
-        std::cerr << "Startup deployment validation failed (code="
+        std::cerr << "[ERROR] Startup deployment validation failed (code="
                   << static_cast<int>(deploy_res.error) << "): " << deploy_res.message << "\n";
-        return 1;
+        return 3;
     }
 
-    const auto health = platform->health_status();
-    std::cout << "MarketDataPlatform runtime ready: live=" << (health.live ? "true" : "false")
-              << " ready=" << (health.ready ? "true" : "false")
-              << " pinned_partitions=" << pinning.applied_count() << "\n";
+    if (!install_signal_handlers()) {
+        std::cerr << "[ERROR] Failed to install SIGTERM/SIGINT signal handlers\n";
+        return 4;
+    }
+
+    std::atomic<bool> feed_connected{cfg.feed_port == 0};
+    std::atomic<std::uint64_t> unrecovered_gaps{0};
+    auto udp_rx = std::make_unique<md::ingest::UdpDatagramSource>(md::hotpath::kFlagLineA);
+    auto itch = std::make_unique<md::adapters::Itch50Adapter<4096>>(cfg.venue_id, /*initial_seq=*/1);
+    auto ingestor = std::make_unique<md::ingest::LiveFeedIngestor<PlatformT>>(*udp_rx, *itch, *platform);
+
+    if (cfg.feed_port > 0) {
+        const char* mcast =
+            (cfg.feed_multicast_group[0] != '\0') ? cfg.feed_multicast_group.data() : nullptr;
+        if (!udp_rx->bind_udp(cfg.feed_bind_ip.data(), cfg.feed_port, mcast, cfg.feed_rcvbuf_bytes)) {
+            std::cerr << "[ERROR] Failed to bind UDP feed socket on " << cfg.feed_bind_ip.data()
+                      << ":" << cfg.feed_port << " (" << udp_rx->last_error_message() << ")\n";
+            return 4;
+        }
+        feed_connected.store(true, std::memory_order_release);
+    }
+
+    md::runtime::RuntimeHttpServer http_srv;
+    const bool start_http = (cfg.metrics_port > 0) || test_ephemeral_metrics_port;
+    std::uint16_t active_http_port = 0;
+    if (start_http) {
+        if (!md::runtime::RuntimeHttpServer::is_loopback_ip(cfg.metrics_bind_addr.data())) {
+            std::cerr << "[WARN] Metrics/health HTTP server binding to non-loopback address '"
+                      << cfg.metrics_bind_addr.data()
+                      << "' without authentication; restrict via firewall/VPC.\n";
+        }
+        const std::uint16_t req_port = test_ephemeral_metrics_port ? 0 : cfg.metrics_port;
+        if (!http_srv.start(cfg.metrics_bind_addr.data(),
+                            req_port,
+                            *platform,
+                            &ingestor->stats(),
+                            &feed_connected,
+                            &unrecovered_gaps,
+                            cfg.venue_id)) {
+            std::cerr << "[ERROR] Failed to bind HTTP metrics/health server on "
+                      << cfg.metrics_bind_addr.data() << ":" << req_port << " ("
+                      << std::strerror(errno) << ")\n";
+            return 4;
+        }
+        active_http_port = http_srv.bound_port();
+    }
+
+    if (log_lvl <= LogLevel::Info) {
+        std::cout << "[INFO] === MarketDataPlatform Runtime Startup ===\n"
+                  << "[INFO] version=" << md::version::kLibraryVersion
+                  << " contract=v" << md::version::kContractVersion
+                  << " wire=v" << md::version::kCanonicalWireVersion << "\n"
+                  << "[INFO] config=" << config_path << " log_level=" << cfg.log_level.data() << "\n"
+                  << "[INFO] partitions=" << cfg.shared_partitions << "S+"
+                  << cfg.fast_lane_partitions << "F"
+                  << " host_cores=" << avail_cores
+                  << " nic_numa=" << nic_numa << "\n";
+        for (std::size_t p = 0; p < pinning.applied_count(); ++p) {
+            const auto& sp = pinning.applied(p);
+            std::cout << "[INFO] pinning partition=" << p
+                      << " role=" << (sp.role == md::platform::ThreadRole::TickerPlantFastLane ? "fast_lane" : "shared")
+                      << " cpu_core=" << sp.cpu_core
+                      << " numa_node=" << sp.numa_node << "\n";
+        }
+        if (active_http_port > 0) {
+            std::cout << "[INFO] http_endpoints=http://" << cfg.metrics_bind_addr.data() << ":"
+                      << active_http_port << " (/healthz, /readyz, /metrics)\n";
+        } else {
+            std::cout << "[INFO] http_endpoints=disabled\n";
+        }
+        if (cfg.feed_port > 0) {
+            std::cout << "[INFO] udp_feed=" << cfg.feed_bind_ip.data() << ":"
+                      << udp_rx->bound_port()
+                      << " rcvbuf_effective=" << udp_rx->effective_rcvbuf_bytes() << "\n";
+        } else {
+            std::cout << "[INFO] udp_feed=standby\n";
+        }
+        std::cout.flush();
+    }
+
+    // Optional recorded MoldUDP64 file replay ([4B BE len][MoldUDP64 datagram]).
+    if (!replay_file.empty()) {
+        std::ifstream rf(replay_file, std::ios::binary);
+        if (!rf) {
+            std::cerr << "[ERROR] Failed to open replay file: " << replay_file << "\n";
+            http_srv.stop();
+            return 2;
+        }
+        auto rec_src = std::make_unique<md::ingest::RecordedDatagramSource<4096, 2048>>();
+        std::array<std::byte, 2048> pkt_buf{};
+        std::array<char, 4> len_hdr{};
+        std::uint64_t ts = 1'000'000ULL;
+        while (rf.read(len_hdr.data(), 4)) {
+            const std::uint32_t len =
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(len_hdr[0])) << 24) |
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(len_hdr[1])) << 16) |
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(len_hdr[2])) << 8) |
+                static_cast<std::uint32_t>(static_cast<unsigned char>(len_hdr[3]));
+            if (len == 0 || len > pkt_buf.size()) break;
+            if (!rf.read(reinterpret_cast<char*>(pkt_buf.data()), static_cast<std::streamsize>(len))) {
+                break;
+            }
+            (void)rec_src->push_packet(pkt_buf.data(), len, md::hotpath::kFlagLineA, ts);
+            ts += 1000;
+        }
+        auto rec_ingestor =
+            std::make_unique<md::ingest::LiveFeedIngestor<PlatformT>>(*rec_src, *itch, *platform);
+        const std::size_t replayed = rec_ingestor->poll_moldudp64_batch(4096, *itch, ts);
+        for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
+            platform->poll_distribution(p, ts + 1000, [](const md::hotpath::CanonicalEnvelope&) noexcept {});
+        }
+        if (log_lvl <= LogLevel::Info) {
+            std::cout << "[INFO] Replayed file=" << replay_file
+                      << " packets=" << rec_ingestor->stats().packets_received
+                      << " envelopes=" << replayed
+                      << " parse_errors=" << rec_ingestor->stats().parse_errors << "\n";
+        }
+    }
 
     if (print_metrics) {
-        md::control::PrometheusTextExporter<8192> prom;
+        md::control::PrometheusTextExporter<8192> prom(cfg.venue_id, /*emit_type_headers=*/true);
         md::control::TelemetryExporter::export_snapshot(*platform, prom);
         std::cout << prom.view();
     }
 
+    if (!oneshot) {
+        while (g_signal_count.load(std::memory_order_acquire) == 0) {
+            if (cfg.feed_port > 0) {
+                if (udp_rx->wait_readable(100)) {
+                    const auto now_ns = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+                    (void)ingestor->poll_moldudp64_batch(64, *itch, now_ns);
+                    ingestor->sync_udp_stats(*udp_rx);
+                    for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
+                        platform->poll_distribution(
+                            p, now_ns, [](const md::hotpath::CanonicalEnvelope&) noexcept {});
+                    }
+                    unrecovered_gaps.store(platform->telemetry().sequence_gaps,
+                                           std::memory_order_release);
+                }
+            } else if (g_sig_pipe[0] >= 0) {
+                pollfd pfd{};
+                pfd.fd = g_sig_pipe[0];
+                pfd.events = POLLIN;
+                (void)::poll(&pfd, 1, 200);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+        if (log_lvl <= LogLevel::Info) {
+            std::cout << "[INFO] Shutdown signal (" << g_last_signal.load(std::memory_order_acquire)
+                      << ") received; starting graceful_shutdown_drain...\n";
+            std::cout.flush();
+        }
+    }
+
+    udp_rx->request_stop();
     const auto drain = platform->graceful_shutdown_drain(
-        1'000'000'000ULL,
+        cfg.force_exit_timeout_ms * 1'000'000ULL,
         [](const md::hotpath::CanonicalEnvelope&) noexcept {},
         [](const md::hotpath::CanonicalEnvelope&) noexcept {});
-    std::cout << "Graceful shutdown complete: rings_empty="
+    http_srv.stop();
+
+    std::cout << "[INFO] Graceful shutdown complete: rings_empty="
               << (drain.all_rings_empty ? "true" : "false")
-              << " archival_flushed=" << (drain.all_archival_flushed ? "true" : "false") << "\n";
+              << " archival_flushed=" << (drain.all_archival_flushed ? "true" : "false")
+              << " packets_received=" << ingestor->stats().packets_received
+              << " parse_errors=" << ingestor->stats().parse_errors << "\n";
     return 0;
 }

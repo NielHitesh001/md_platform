@@ -1,10 +1,16 @@
 #include "platform_config.hpp"
 #include "platform_version.hpp"
+#include "runtime_http_server.hpp"
 
+#include <arpa/inet.h>
 #include <cassert>
 #include <cstring>
 #include <iostream>
+#include <netinet/in.h>
+#include <string>
 #include <string_view>
+#include <sys/socket.h>
+#include <unistd.h>
 
 using namespace md::config;
 using namespace md::hotpath;
@@ -172,11 +178,146 @@ void test_validation_rejects_invalid_configs() {
     static_assert(!md::version::is_contract_compatible(1, 99));
 }
 
+void test_strict_kv_and_runtime_safety() {
+    std::array<char, 256> err{};
+
+    // 1. Unknown key rejected
+    {
+        PlatformConfig<8> cfg;
+        const auto r = parse_config_kv_detailed("cpu_afinity = 2\n", cfg, err);
+        assert(!r.valid);
+        assert(r.error == ConfigError::UnknownConfigKey);
+    }
+
+    // 2. Duplicate key rejected (except entitlement)
+    {
+        PlatformConfig<8> cfg;
+        const auto r = parse_config_kv_detailed("venue_id = 1\nvenue_id = 2\n", cfg, err);
+        assert(!r.valid);
+        assert(r.error == ConfigError::DuplicateConfigKey);
+    }
+
+    // 3. Dotted per-partition keys + safety validation
+    {
+        PlatformConfig<8> cfg;
+        constexpr std::string_view kDotted = R"(
+contract_version = 1.0
+venue_id = 1
+s3_bucket = md-prod
+s3_prefix = v1
+shared_partitions = 2
+fast_lane_partitions = 1
+partition.0.cpu = 1
+partition.1.cpu = 2
+partition.2.cpu = 3
+partition.2.numa_node = 0
+)";
+        assert(parse_config_kv_detailed(kDotted, cfg, err).valid);
+        assert(cfg.effective_partition_cpu(0) == 1);
+        assert(cfg.effective_partition_cpu(1) == 2);
+        assert(cfg.effective_partition_cpu(2) == 3);
+        assert(cfg.effective_partition_numa(2) == 0);
+        assert(validate_runtime_safety(cfg, /*available_cores=*/8, /*nic_numa_node=*/0, err).valid);
+
+        // Nonexistent core
+        assert(validate_runtime_safety(cfg, /*available_cores=*/2, /*nic_numa_node=*/0, err).error ==
+               ConfigError::NonexistentCpuCore);
+
+        // NUMA mismatch
+        assert(validate_runtime_safety(cfg, /*available_cores=*/8, /*nic_numa_node=*/1, err).error ==
+               ConfigError::NumaNodeMismatch);
+    }
+
+    // 4. Overlapping CPU core pinning rejected unless overridden
+    {
+        PlatformConfig<8> cfg;
+        constexpr std::string_view kOverlap = R"(
+s3_bucket = md-prod
+s3_prefix = v1
+partition.0.cpu = 2
+partition.1.cpu = 2
+)";
+        assert(parse_config_kv_detailed(kOverlap, cfg, err).valid);
+        assert(validate_runtime_safety(cfg, 8, -1, err).error == ConfigError::OverlappingCpuAffinity);
+        cfg.allow_overlapping_cores = true;
+        assert(validate_runtime_safety(cfg, 8, -1, err).valid);
+    }
+
+    // 5. Contract version mismatch
+    {
+        PlatformConfig<8> cfg;
+        assert(parse_config_kv_detailed("contract_version = 2.0\ns3_bucket = b\ns3_prefix = p\n", cfg, err).valid);
+        assert(validate_runtime_safety(cfg, 8, -1, err).error == ConfigError::ContractVersionMismatch);
+    }
+}
+
+std::string http_get_local(std::uint16_t port, const char* path) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    assert(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    assert(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    const std::string req = std::string("GET ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    assert(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+
+    std::string resp;
+    std::array<char, 4096> buf{};
+    for (;;) {
+        const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+        if (n <= 0) break;
+        resp.append(buf.data(), static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    return resp;
+}
+
+void test_runtime_http_server() {
+    MockSink sink;
+    MockReplay replay;
+    MarketDataPlatform<2, 64, 64, 4, 1> platform(sink, replay, /*venue_id=*/7);
+
+    std::atomic<bool> feed_conn{true};
+    std::atomic<std::uint64_t> unrec_gaps{0};
+    md::ingest::IngestStats stats{};
+    stats.packets_received = 42;
+
+    md::runtime::RuntimeHttpServer srv;
+    assert(srv.start("127.0.0.1", 0, platform, &stats, &feed_conn, &unrec_gaps, 7));
+    const std::uint16_t port = srv.bound_port();
+    assert(port != 0);
+
+    const auto hz = http_get_local(port, "/healthz");
+    assert(hz.find("200 OK") != std::string::npos);
+    assert(hz.find("\"live\":true") != std::string::npos);
+
+    const auto rz = http_get_local(port, "/readyz");
+    assert(rz.find("200 OK") != std::string::npos);
+    assert(rz.find("\"ready\":true") != std::string::npos);
+
+    // Simulate unrecovered gap -> /readyz returns 503
+    unrec_gaps.store(1, std::memory_order_release);
+    const auto rz_gap = http_get_local(port, "/readyz");
+    assert(rz_gap.find("503 Service Unavailable") != std::string::npos);
+    assert(rz_gap.find("\"ready\":false") != std::string::npos);
+
+    const auto mx = http_get_local(port, "/metrics");
+    assert(mx.find("200 OK") != std::string::npos);
+    assert(mx.find("md_platform_ingest_packets_received_total{venue_id=\"7\"} 42") != std::string::npos);
+    assert(mx.find("md_platform_unrecovered_gaps{venue_id=\"7\"} 1.000000") != std::string::npos);
+
+    srv.stop();
+}
+
 }  // namespace
 
 int main() {
     test_kv_parser_and_startup_deployment();
     test_validation_rejects_invalid_configs();
+    test_strict_kv_and_runtime_safety();
+    test_runtime_http_server();
     std::cout << "All C++20 configuration & deployment checks passed!\n";
     return 0;
 }
