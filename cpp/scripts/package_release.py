@@ -9,6 +9,7 @@ INSTALL.md/VERSION/MANIFEST/MANIFEST.json, and produces a .tar.gz release artifa
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -19,7 +20,16 @@ import sys
 import tarfile
 from pathlib import Path
 
-FLAGS = ["-std=c++20", "-O3", "-Wall", "-Wextra", "-Werror"]
+FLAGS = [
+    "-std=c++20",
+    "-O3",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wshadow",
+    "-Wconversion",
+    "-Wpedantic",
+]
 
 
 def parse_version_header(header_path: Path) -> tuple[str, str, int]:
@@ -48,7 +58,7 @@ def write_install_readme(path: Path, pkg_name: str, lib_ver: str, contract_ver: 
 
 ```bash
 tar -xzf {pkg_name}.tar.gz
-cd {pkg_name}
+cd {pkg_name} || exit
 shasum -a 256 -c MANIFEST   # macOS / BSD
 # sha256sum -c MANIFEST     # Linux
 ```
@@ -73,14 +83,17 @@ curl -fsS http://127.0.0.1:9100/readyz
 curl -fsS http://127.0.0.1:9100/metrics | head -n 20
 ```
 
-Stop cleanly with `SIGTERM` (`kill -TERM <pid>`). See `docs/DEPLOYMENT_RUNTIME.md` for the full operational runbook.
+Stop cleanly with `SIGTERM` (`pkill -TERM -x md_runtime`). See `docs/DEPLOYMENT_RUNTIME.md`
+for the full operational runbook.
 """,
         encoding="utf-8",
     )
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Package a versioned C++20 Market Data Platform release.")
+    parser = argparse.ArgumentParser(
+        description="Package a versioned C++20 Market Data Platform release."
+    )
     parser.add_argument("--cxx", default=os.environ.get("CXX", "c++"), help="C++ compiler")
     parser.add_argument(
         "--out-dir",
@@ -94,6 +107,7 @@ def main() -> int:
     include_dir = repo_root / "cpp" / "include"
     docs_dir = repo_root / "cpp" / "docs"
     config_dir = repo_root / "cpp" / "config"
+    tests_dir = repo_root / "cpp" / "tests"
     runtime_src = repo_root / "cpp" / "src" / "md_runtime_main.cpp"
 
     lib_ver, contract_ver, wire_ver = parse_version_header(include_dir / "platform_version.hpp")
@@ -104,6 +118,7 @@ def main() -> int:
     (stage_dir / "include").mkdir(parents=True, exist_ok=True)
     (stage_dir / "docs").mkdir(parents=True, exist_ok=True)
     (stage_dir / "config").mkdir(parents=True, exist_ok=True)
+    (stage_dir / "tests").mkdir(parents=True, exist_ok=True)
     (stage_dir / "bin").mkdir(parents=True, exist_ok=True)
 
     # 1. Stage headers, documentation, sample config, VERSION, and INSTALL.md
@@ -117,6 +132,10 @@ def main() -> int:
     if config_dir.exists():
         for cfg_file in sorted(config_dir.glob("*.conf")):
             shutil.copy2(cfg_file, stage_dir / "config" / cfg_file.name)
+    shutil.copy2(
+        tests_dir / "regression_baselines.json",
+        stage_dir / "tests" / "regression_baselines.json",
+    )
 
     (stage_dir / "VERSION").write_text(
         f"package={pkg_name}\n"
@@ -178,7 +197,11 @@ def main() -> int:
         ti.mtime = 0
         return ti
 
-    with tarfile.open(tar_path, "w:gz") as tar:
+    with (
+        tar_path.open("wb") as raw_archive,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw_archive, mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w") as tar,
+    ):
         for item in sorted(stage_dir.rglob("*")):
             arcname = f"{pkg_name}/{item.relative_to(stage_dir).as_posix()}"
             tar.add(item, arcname=arcname, recursive=False, filter=_reset_tarinfo)
