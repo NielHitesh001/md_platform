@@ -1,0 +1,5 @@
+=== Extended Live-Ingest & Loss Recovery Run: 20261206T100032Z ===
+[ERROR] UdpDatagramSource: inet_pton(bind_ip) failed: invalid IPv4 address: Invalid argument (errno=22)
+[ERROR] UdpDatagramSource: inet_pton(multicast_group) failed: invalid IPv4 address: Invalid argument (errno=22)
+[WS1 Loopback+Recovery] total=1000 sent=982 dropped_sim=18 recv=982 bytes=56956 replay_reqs=12 srv_handled=12 elapsed_us=11907 os_drop_supported=false
+All C++20 live feed integration checks passed!
