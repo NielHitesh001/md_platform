@@ -1,0 +1,313 @@
+compile exit=0
+run exit=-6
+[ERROR] UdpDatagramSource: inet_pton(bind_ip) failed: invalid IPv4 address: Invalid argument (errno=22)
+[ERROR] UdpDatagramSource: inet_pton(multicast_group) failed: invalid IPv4 address: Invalid argument (errno=22)
+==================
+WARNING: ThreadSanitizer: data race (pid=86500)
+  Read of size 1 at 0x00010c004191 by thread T2:
+    #0 md::recovery::InstrumentRecoveryTracker<256ul>::is_stale(unsigned long long) const recovery_engine.hpp:72 (test_live_feed_original_tsan:arm64+0x10000e2cc)
+    #1 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0::operator()() const test_live_feed_ingest.cpp:400 (test_live_feed_original_tsan:arm64+0x10000e2cc)
+    #2 std::__1::__invoke_result_impl<void, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>::type std::__1::__invoke[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) invoke.h:90 (test_live_feed_original_tsan:arm64+0x10000e2cc)
+    #3 void std::__1::__thread_execute[abi:nqe220106]<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0ul>(std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>&, std::__1::__integer_sequence<unsigned long, 0ul>) thread.h:161 (test_live_feed_original_tsan:arm64+0x10000e2cc)
+    #4 void* std::__1::__thread_proxy[abi:nqe220106]<std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>>(void*) thread.h:169 (test_live_feed_original_tsan:arm64+0x10000e2cc)
+
+  Previous write of size 1 at 0x00010c004191 by main thread:
+    #0 md::recovery::InstrumentRecoveryTracker<256ul>::mark_stale(unsigned long long, unsigned long long, unsigned long long) recovery_engine.hpp:48 (test_live_feed_original_tsan:arm64+0x10000f3f8)
+    #1 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_feed_packet(md::hotpath::CanonicalEnvelope, unsigned char, unsigned long long) marketdata_pipeline.hpp:79 (test_live_feed_original_tsan:arm64+0x10000f3f8)
+    #2 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)::operator()(md::hotpath::CanonicalEnvelope const&) const live_feed_ingest.hpp:724 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #3 unsigned long md::adapters::FeedSessionDriver::process_datagram<unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)>(std::byte const*, unsigned long, unsigned long long, md::adapters::Itch50Adapter<1024ul>&&) venue_adapter.hpp:149 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #4 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long) live_feed_ingest.hpp:719 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #5 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:425 (test_live_feed_original_tsan:arm64+0x100003d5c)
+    #6 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003d5c)
+
+  As if synchronized via sleep:
+    #0 nanosleep <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x31f18)
+    #1 std::__1::this_thread::sleep_for(std::__1::chrono::duration<long long, std::__1::ratio<1l, 1000000000l>> const&) <null> (libc++.1.dylib:arm64e+0x8e80)
+
+  Location is heap block of size 3610560 at 0x00010c004000 allocated by main thread:
+    #0 operator new(unsigned long, std::align_val_t) <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x91e5c)
+    #1 std::__1::unique_ptr<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, std::__1::default_delete<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>>> std::__1::make_unique[abi:nqe220106]<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, (anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int, int, 0>((anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int&&, int&&) unique_ptr.h:761 (test_live_feed_original_tsan:arm64+0x100003584)
+    #2 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:359 (test_live_feed_original_tsan:arm64+0x100003584)
+    #3 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003584)
+
+  Thread T2 (tid=1806007, running) created by main thread at:
+    #0 pthread_create <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x33bac)
+    #1 std::__1::__libcpp_thread_create[abi:nqe220106](_opaque_pthread_t**, void* (*)(void*), void*) pthread.h:182 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #2 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:221 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #3 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:212 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #4 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:389 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #5 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003bf0)
+
+SUMMARY: ThreadSanitizer: data race recovery_engine.hpp:72 in md::recovery::InstrumentRecoveryTracker<256ul>::is_stale(unsigned long long) const
+==================
+==================
+WARNING: ThreadSanitizer: data race (pid=86500)
+  Read of size 8 at 0x00010c004178 by thread T2:
+    #0 md::recovery::InstrumentRecoveryTracker<256ul>::is_stale(unsigned long long) const recovery_engine.hpp:73 (test_live_feed_original_tsan:arm64+0x10000e2e0)
+    #1 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0::operator()() const test_live_feed_ingest.cpp:400 (test_live_feed_original_tsan:arm64+0x10000e2e0)
+    #2 std::__1::__invoke_result_impl<void, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>::type std::__1::__invoke[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) invoke.h:90 (test_live_feed_original_tsan:arm64+0x10000e2e0)
+    #3 void std::__1::__thread_execute[abi:nqe220106]<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0ul>(std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>&, std::__1::__integer_sequence<unsigned long, 0ul>) thread.h:161 (test_live_feed_original_tsan:arm64+0x10000e2e0)
+    #4 void* std::__1::__thread_proxy[abi:nqe220106]<std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>>(void*) thread.h:169 (test_live_feed_original_tsan:arm64+0x10000e2e0)
+
+  Previous write of size 8 at 0x00010c004178 by main thread:
+    #0 md::recovery::InstrumentRecoveryTracker<256ul>::mark_stale(unsigned long long, unsigned long long, unsigned long long) recovery_engine.hpp:44 (test_live_feed_original_tsan:arm64+0x10000f3c4)
+    #1 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_feed_packet(md::hotpath::CanonicalEnvelope, unsigned char, unsigned long long) marketdata_pipeline.hpp:79 (test_live_feed_original_tsan:arm64+0x10000f3c4)
+    #2 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)::operator()(md::hotpath::CanonicalEnvelope const&) const live_feed_ingest.hpp:724 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #3 unsigned long md::adapters::FeedSessionDriver::process_datagram<unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)>(std::byte const*, unsigned long, unsigned long long, md::adapters::Itch50Adapter<1024ul>&&) venue_adapter.hpp:149 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #4 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long) live_feed_ingest.hpp:719 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #5 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:425 (test_live_feed_original_tsan:arm64+0x100003d5c)
+    #6 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003d5c)
+
+  Location is heap block of size 3610560 at 0x00010c004000 allocated by main thread:
+    #0 operator new(unsigned long, std::align_val_t) <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x91e5c)
+    #1 std::__1::unique_ptr<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, std::__1::default_delete<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>>> std::__1::make_unique[abi:nqe220106]<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, (anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int, int, 0>((anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int&&, int&&) unique_ptr.h:761 (test_live_feed_original_tsan:arm64+0x100003584)
+    #2 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:359 (test_live_feed_original_tsan:arm64+0x100003584)
+    #3 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003584)
+
+  Thread T2 (tid=1806007, running) created by main thread at:
+    #0 pthread_create <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x33bac)
+    #1 std::__1::__libcpp_thread_create[abi:nqe220106](_opaque_pthread_t**, void* (*)(void*), void*) pthread.h:182 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #2 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:221 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #3 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:212 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #4 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:389 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #5 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003bf0)
+
+SUMMARY: ThreadSanitizer: data race recovery_engine.hpp:73 in md::recovery::InstrumentRecoveryTracker<256ul>::is_stale(unsigned long long) const
+==================
+==================
+WARNING: ThreadSanitizer: data race (pid=86500)
+  Write of size 8 at 0x00010c337408 by thread T2:
+    #0 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:474 (test_live_feed_original_tsan:arm64+0x10000e784)
+    #1 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::route_and_process(md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:316 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #3 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_recovery_reconciled(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_pipeline.hpp:120 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #4 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0::operator()() const test_live_feed_ingest.cpp:406 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #5 std::__1::__invoke_result_impl<void, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>::type std::__1::__invoke[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) invoke.h:90 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #6 void std::__1::__thread_execute[abi:nqe220106]<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0ul>(std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>&, std::__1::__integer_sequence<unsigned long, 0ul>) thread.h:161 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #7 void* std::__1::__thread_proxy[abi:nqe220106]<std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>>(void*) thread.h:169 (test_live_feed_original_tsan:arm64+0x10000e28c)
+
+  Previous write of size 8 at 0x00010c337408 by main thread:
+    #0 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:474 (test_live_feed_original_tsan:arm64+0x10000e784)
+    #1 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_feed_packet(md::hotpath::CanonicalEnvelope, unsigned char, unsigned long long) marketdata_pipeline.hpp:112 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #3 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)::operator()(md::hotpath::CanonicalEnvelope const&) const live_feed_ingest.hpp:724 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #4 unsigned long md::adapters::FeedSessionDriver::process_datagram<unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)>(std::byte const*, unsigned long, unsigned long long, md::adapters::Itch50Adapter<1024ul>&&) venue_adapter.hpp:149 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #5 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long) live_feed_ingest.hpp:719 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #6 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:425 (test_live_feed_original_tsan:arm64+0x100003d5c)
+    #7 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003d5c)
+
+  Location is heap block of size 3610560 at 0x00010c004000 allocated by main thread:
+    #0 operator new(unsigned long, std::align_val_t) <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x91e5c)
+    #1 std::__1::unique_ptr<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, std::__1::default_delete<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>>> std::__1::make_unique[abi:nqe220106]<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, (anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int, int, 0>((anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int&&, int&&) unique_ptr.h:761 (test_live_feed_original_tsan:arm64+0x100003584)
+    #2 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:359 (test_live_feed_original_tsan:arm64+0x100003584)
+    #3 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003584)
+
+  Thread T2 (tid=1806007, running) created by main thread at:
+    #0 pthread_create <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x33bac)
+    #1 std::__1::__libcpp_thread_create[abi:nqe220106](_opaque_pthread_t**, void* (*)(void*), void*) pthread.h:182 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #2 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:221 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #3 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:212 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #4 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:389 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #5 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003bf0)
+
+SUMMARY: ThreadSanitizer: data race marketdata_hotpath.hpp:474 in md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long)
+==================
+==================
+WARNING: ThreadSanitizer: data race (pid=86500)
+  Read of size 1 at 0x00010c338778 by thread T2:
+    #0 md::hotpath::LatestValueCache<256ul, 5ul>::upsert(md::hotpath::CanonicalEnvelope const&) marketdata_hotpath.hpp:363 (test_live_feed_original_tsan:arm64+0x10000e7c0)
+    #1 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:475 (test_live_feed_original_tsan:arm64+0x10000e7c0)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #3 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::route_and_process(md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:316 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #4 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_recovery_reconciled(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_pipeline.hpp:120 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #5 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0::operator()() const test_live_feed_ingest.cpp:406 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #6 std::__1::__invoke_result_impl<void, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>::type std::__1::__invoke[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) invoke.h:90 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #7 void std::__1::__thread_execute[abi:nqe220106]<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0ul>(std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>&, std::__1::__integer_sequence<unsigned long, 0ul>) thread.h:161 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #8 void* std::__1::__thread_proxy[abi:nqe220106]<std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>>(void*) thread.h:169 (test_live_feed_original_tsan:arm64+0x10000e28c)
+
+  Previous write of size 1 at 0x00010c338778 by main thread:
+    #0 md::hotpath::LatestValueCache<256ul, 5ul>::upsert(md::hotpath::CanonicalEnvelope const&) marketdata_hotpath.hpp:370 (test_live_feed_original_tsan:arm64+0x10000e84c)
+    #1 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:475 (test_live_feed_original_tsan:arm64+0x10000e84c)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #3 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_feed_packet(md::hotpath::CanonicalEnvelope, unsigned char, unsigned long long) marketdata_pipeline.hpp:112 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #4 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)::operator()(md::hotpath::CanonicalEnvelope const&) const live_feed_ingest.hpp:724 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #5 unsigned long md::adapters::FeedSessionDriver::process_datagram<unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)>(std::byte const*, unsigned long, unsigned long long, md::adapters::Itch50Adapter<1024ul>&&) venue_adapter.hpp:149 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #6 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long) live_feed_ingest.hpp:719 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #7 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:425 (test_live_feed_original_tsan:arm64+0x100003d5c)
+    #8 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003d5c)
+
+  Location is heap block of size 3610560 at 0x00010c004000 allocated by main thread:
+    #0 operator new(unsigned long, std::align_val_t) <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x91e5c)
+    #1 std::__1::unique_ptr<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, std::__1::default_delete<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>>> std::__1::make_unique[abi:nqe220106]<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, (anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int, int, 0>((anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int&&, int&&) unique_ptr.h:761 (test_live_feed_original_tsan:arm64+0x100003584)
+    #2 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:359 (test_live_feed_original_tsan:arm64+0x100003584)
+    #3 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003584)
+
+  Thread T2 (tid=1806007, running) created by main thread at:
+    #0 pthread_create <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x33bac)
+    #1 std::__1::__libcpp_thread_create[abi:nqe220106](_opaque_pthread_t**, void* (*)(void*), void*) pthread.h:182 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #2 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:221 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #3 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:212 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #4 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:389 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #5 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003bf0)
+
+SUMMARY: ThreadSanitizer: data race marketdata_hotpath.hpp:363 in md::hotpath::LatestValueCache<256ul, 5ul>::upsert(md::hotpath::CanonicalEnvelope const&)
+==================
+==================
+WARNING: ThreadSanitizer: data race (pid=86500)
+  Read of size 8 at 0x00010c3385c8 by thread T2:
+    #0 md::hotpath::LatestValueCache<256ul, 5ul>::upsert(md::hotpath::CanonicalEnvelope const&) marketdata_hotpath.hpp:363 (test_live_feed_original_tsan:arm64+0x10000e7d4)
+    #1 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:475 (test_live_feed_original_tsan:arm64+0x10000e7d4)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #3 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::route_and_process(md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:316 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #4 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_recovery_reconciled(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_pipeline.hpp:120 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #5 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0::operator()() const test_live_feed_ingest.cpp:406 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #6 std::__1::__invoke_result_impl<void, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>::type std::__1::__invoke[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) invoke.h:90 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #7 void std::__1::__thread_execute[abi:nqe220106]<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0ul>(std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>&, std::__1::__integer_sequence<unsigned long, 0ul>) thread.h:161 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #8 void* std::__1::__thread_proxy[abi:nqe220106]<std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>>(void*) thread.h:169 (test_live_feed_original_tsan:arm64+0x10000e28c)
+
+  Previous write of size 8 at 0x00010c3385c8 by main thread:
+    #0 md::hotpath::LatestValueCache<256ul, 5ul>::upsert(md::hotpath::CanonicalEnvelope const&) marketdata_hotpath.hpp:367 (test_live_feed_original_tsan:arm64+0x10000e824)
+    #1 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:475 (test_live_feed_original_tsan:arm64+0x10000e824)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #3 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_feed_packet(md::hotpath::CanonicalEnvelope, unsigned char, unsigned long long) marketdata_pipeline.hpp:112 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #4 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)::operator()(md::hotpath::CanonicalEnvelope const&) const live_feed_ingest.hpp:724 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #5 unsigned long md::adapters::FeedSessionDriver::process_datagram<unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)>(std::byte const*, unsigned long, unsigned long long, md::adapters::Itch50Adapter<1024ul>&&) venue_adapter.hpp:149 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #6 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long) live_feed_ingest.hpp:719 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #7 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:435 (test_live_feed_original_tsan:arm64+0x1000040f8)
+    #8 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x1000040f8)
+
+  Location is heap block of size 3610560 at 0x00010c004000 allocated by main thread:
+    #0 operator new(unsigned long, std::align_val_t) <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x91e5c)
+    #1 std::__1::unique_ptr<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, std::__1::default_delete<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>>> std::__1::make_unique[abi:nqe220106]<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, (anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int, int, 0>((anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int&&, int&&) unique_ptr.h:761 (test_live_feed_original_tsan:arm64+0x100003584)
+    #2 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:359 (test_live_feed_original_tsan:arm64+0x100003584)
+    #3 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003584)
+
+  Thread T2 (tid=1806007, running) created by main thread at:
+    #0 pthread_create <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x33bac)
+    #1 std::__1::__libcpp_thread_create[abi:nqe220106](_opaque_pthread_t**, void* (*)(void*), void*) pthread.h:182 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #2 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:221 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #3 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:212 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #4 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:389 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #5 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003bf0)
+
+SUMMARY: ThreadSanitizer: data race marketdata_hotpath.hpp:363 in md::hotpath::LatestValueCache<256ul, 5ul>::upsert(md::hotpath::CanonicalEnvelope const&)
+==================
+==================
+WARNING: ThreadSanitizer: data race (pid=86500)
+  Write of size 1 at 0x00010c338778 by thread T2:
+    #0 md::hotpath::LatestValueCache<256ul, 5ul>::upsert(md::hotpath::CanonicalEnvelope const&) marketdata_hotpath.hpp:370 (test_live_feed_original_tsan:arm64+0x10000e84c)
+    #1 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:475 (test_live_feed_original_tsan:arm64+0x10000e84c)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #3 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::route_and_process(md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:316 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #4 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_recovery_reconciled(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_pipeline.hpp:120 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #5 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0::operator()() const test_live_feed_ingest.cpp:406 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #6 std::__1::__invoke_result_impl<void, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>::type std::__1::__invoke[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) invoke.h:90 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #7 void std::__1::__thread_execute[abi:nqe220106]<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0ul>(std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>&, std::__1::__integer_sequence<unsigned long, 0ul>) thread.h:161 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #8 void* std::__1::__thread_proxy[abi:nqe220106]<std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>>(void*) thread.h:169 (test_live_feed_original_tsan:arm64+0x10000e28c)
+
+  Previous write of size 1 at 0x00010c338778 by main thread:
+    #0 md::hotpath::LatestValueCache<256ul, 5ul>::upsert(md::hotpath::CanonicalEnvelope const&) marketdata_hotpath.hpp:370 (test_live_feed_original_tsan:arm64+0x10000e84c)
+    #1 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:475 (test_live_feed_original_tsan:arm64+0x10000e84c)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #3 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_feed_packet(md::hotpath::CanonicalEnvelope, unsigned char, unsigned long long) marketdata_pipeline.hpp:112 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #4 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)::operator()(md::hotpath::CanonicalEnvelope const&) const live_feed_ingest.hpp:724 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #5 unsigned long md::adapters::FeedSessionDriver::process_datagram<unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)>(std::byte const*, unsigned long, unsigned long long, md::adapters::Itch50Adapter<1024ul>&&) venue_adapter.hpp:149 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #6 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long) live_feed_ingest.hpp:719 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #7 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:435 (test_live_feed_original_tsan:arm64+0x1000040f8)
+    #8 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x1000040f8)
+
+  Location is heap block of size 3610560 at 0x00010c004000 allocated by main thread:
+    #0 operator new(unsigned long, std::align_val_t) <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x91e5c)
+    #1 std::__1::unique_ptr<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, std::__1::default_delete<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>>> std::__1::make_unique[abi:nqe220106]<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, (anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int, int, 0>((anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int&&, int&&) unique_ptr.h:761 (test_live_feed_original_tsan:arm64+0x100003584)
+    #2 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:359 (test_live_feed_original_tsan:arm64+0x100003584)
+    #3 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003584)
+
+  Thread T2 (tid=1806007, running) created by main thread at:
+    #0 pthread_create <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x33bac)
+    #1 std::__1::__libcpp_thread_create[abi:nqe220106](_opaque_pthread_t**, void* (*)(void*), void*) pthread.h:182 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #2 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:221 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #3 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:212 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #4 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:389 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #5 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003bf0)
+
+SUMMARY: ThreadSanitizer: data race marketdata_hotpath.hpp:370 in md::hotpath::LatestValueCache<256ul, 5ul>::upsert(md::hotpath::CanonicalEnvelope const&)
+==================
+==================
+WARNING: ThreadSanitizer: data race (pid=86500)
+  Write of size 8 at 0x00010c353480 by thread T2:
+    #0 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:476 (test_live_feed_original_tsan:arm64+0x10000e878)
+    #1 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::route_and_process(md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:316 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #3 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_recovery_reconciled(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_pipeline.hpp:120 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #4 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0::operator()() const test_live_feed_ingest.cpp:406 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #5 std::__1::__invoke_result_impl<void, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>::type std::__1::__invoke[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) invoke.h:90 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #6 void std::__1::__thread_execute[abi:nqe220106]<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0ul>(std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>&, std::__1::__integer_sequence<unsigned long, 0ul>) thread.h:161 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #7 void* std::__1::__thread_proxy[abi:nqe220106]<std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>>(void*) thread.h:169 (test_live_feed_original_tsan:arm64+0x10000e28c)
+
+  Previous write of size 8 at 0x00010c353480 by main thread:
+    #0 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:476 (test_live_feed_original_tsan:arm64+0x10000e878)
+    #1 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_feed_packet(md::hotpath::CanonicalEnvelope, unsigned char, unsigned long long) marketdata_pipeline.hpp:112 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #3 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)::operator()(md::hotpath::CanonicalEnvelope const&) const live_feed_ingest.hpp:724 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #4 unsigned long md::adapters::FeedSessionDriver::process_datagram<unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)>(std::byte const*, unsigned long, unsigned long long, md::adapters::Itch50Adapter<1024ul>&&) venue_adapter.hpp:149 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #5 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long) live_feed_ingest.hpp:719 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #6 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:435 (test_live_feed_original_tsan:arm64+0x1000040f8)
+    #7 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x1000040f8)
+
+  Location is heap block of size 3610560 at 0x00010c004000 allocated by main thread:
+    #0 operator new(unsigned long, std::align_val_t) <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x91e5c)
+    #1 std::__1::unique_ptr<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, std::__1::default_delete<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>>> std::__1::make_unique[abi:nqe220106]<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, (anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int, int, 0>((anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int&&, int&&) unique_ptr.h:761 (test_live_feed_original_tsan:arm64+0x100003584)
+    #2 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:359 (test_live_feed_original_tsan:arm64+0x100003584)
+    #3 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003584)
+
+  Thread T2 (tid=1806007, running) created by main thread at:
+    #0 pthread_create <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x33bac)
+    #1 std::__1::__libcpp_thread_create[abi:nqe220106](_opaque_pthread_t**, void* (*)(void*), void*) pthread.h:182 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #2 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:221 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #3 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:212 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #4 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:389 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #5 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003bf0)
+
+SUMMARY: ThreadSanitizer: data race marketdata_hotpath.hpp:476 in md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long)
+==================
+==================
+WARNING: ThreadSanitizer: data race (pid=86500)
+  Read of size 8 at 0x00010c3534a0 by thread T2:
+    #0 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:487 (test_live_feed_original_tsan:arm64+0x10000e9d0)
+    #1 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::route_and_process(md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:316 (test_live_feed_original_tsan:arm64+0x10000e568)
+    #3 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_recovery_reconciled(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_pipeline.hpp:120 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #4 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0::operator()() const test_live_feed_ingest.cpp:406 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #5 std::__1::__invoke_result_impl<void, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>::type std::__1::__invoke[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) invoke.h:90 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #6 void std::__1::__thread_execute[abi:nqe220106]<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0ul>(std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>&, std::__1::__integer_sequence<unsigned long, 0ul>) thread.h:161 (test_live_feed_original_tsan:arm64+0x10000e28c)
+    #7 void* std::__1::__thread_proxy[abi:nqe220106]<std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0>>(void*) thread.h:169 (test_live_feed_original_tsan:arm64+0x10000e28c)
+
+  Previous write of size 8 at 0x00010c3534a0 by main thread:
+    #0 md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long) marketdata_hotpath.hpp:488 (test_live_feed_original_tsan:arm64+0x10000e9e4)
+    #1 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::process_on_partition(unsigned long, md::hotpath::CanonicalEnvelope const&, unsigned long long) marketdata_pipeline.hpp:322 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #2 md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>::on_feed_packet(md::hotpath::CanonicalEnvelope, unsigned char, unsigned long long) marketdata_pipeline.hpp:112 (test_live_feed_original_tsan:arm64+0x10000f16c)
+    #3 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)::operator()(md::hotpath::CanonicalEnvelope const&) const live_feed_ingest.hpp:724 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #4 unsigned long md::adapters::FeedSessionDriver::process_datagram<unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long)::'lambda'(md::hotpath::CanonicalEnvelope const&)>(std::byte const*, unsigned long, unsigned long long, md::adapters::Itch50Adapter<1024ul>&&) venue_adapter.hpp:149 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #5 unsigned long md::ingest::LiveFeedIngestor<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, 2048ul>::poll_moldudp64_batch<md::adapters::Itch50Adapter<1024ul>>(unsigned long, md::adapters::Itch50Adapter<1024ul>&, unsigned long long) live_feed_ingest.hpp:719 (test_live_feed_original_tsan:arm64+0x10000c4f0)
+    #6 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:435 (test_live_feed_original_tsan:arm64+0x1000040f8)
+    #7 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x1000040f8)
+
+  Location is heap block of size 3610560 at 0x00010c004000 allocated by main thread:
+    #0 operator new(unsigned long, std::align_val_t) <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x91e5c)
+    #1 std::__1::unique_ptr<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, std::__1::default_delete<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>>> std::__1::make_unique[abi:nqe220106]<md::platform::MarketDataPlatform<2ul, 4096ul, 256ul, 64ul, 1ul>, (anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int, int, 0>((anonymous namespace)::NullSink&, md::ingest::UdpMoldReplayClient&, int&&, int&&) unique_ptr.h:761 (test_live_feed_original_tsan:arm64+0x100003584)
+    #2 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:359 (test_live_feed_original_tsan:arm64+0x100003584)
+    #3 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003584)
+
+  Thread T2 (tid=1806007, running) created by main thread at:
+    #0 pthread_create <null> (libclang_rt.tsan_osx_dynamic.dylib:arm64e+0x33bac)
+    #1 std::__1::__libcpp_thread_create[abi:nqe220106](_opaque_pthread_t**, void* (*)(void*), void*) pthread.h:182 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #2 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:221 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #3 std::__1::thread::thread[abi:nqe220106]<(anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0, 0>((anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery()::$_0&&) thread.h:212 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #4 (anonymous namespace)::test_sustained_udp_loopback_with_replay_recovery() test_live_feed_ingest.cpp:389 (test_live_feed_original_tsan:arm64+0x100003bf0)
+    #5 main test_live_feed_ingest.cpp:490 (test_live_feed_original_tsan:arm64+0x100003bf0)
+
+SUMMARY: ThreadSanitizer: data race marketdata_hotpath.hpp:487 in md::hotpath::TickerPlantPartition<4096ul, 256ul, 5ul>::process(md::hotpath::CanonicalEnvelope, unsigned long long)
+==================
+[WS1 Loopback+Recovery] total=1000 sent=982 dropped_sim=18 recv=982 bytes=56956 replay_reqs=12 srv_handled=12 elapsed_us=98086 os_drop_supported=false
+All C++20 live feed integration checks passed!
+ThreadSanitizer: reported 8 warnings

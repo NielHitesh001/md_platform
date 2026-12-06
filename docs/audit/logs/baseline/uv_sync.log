@@ -1,0 +1,38 @@
+Using CPython 3.12.0 interpreter at: /Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12
+Creating virtual environment at: .venv
+Resolved 32 packages in 4ms
+   Building marketdata @ file:///private/tmp/md_platform_audit/before
+      Built marketdata @ file:///private/tmp/md_platform_audit/before
+Prepared 1 package in 955ms
+Installed 31 packages in 53ms
+ + annotated-types==0.8.0
+ + anyio==4.16.0
+ + certifi==2026.11.20
+ + duckdb==2.0.1
+ + exchange-calendars==4.13.4
+ + h11==0.16.0
+ + httpcore==1.0.9
+ + httpx==0.29.0
+ + idna==3.21
+ + iniconfig==2.3.1
+ + korean-lunar-calendar==0.4.0
+ + marketdata==0.1.0 (from file:///private/tmp/md_platform_audit/before)
+ + numpy==2.5.5
+ + packaging==26.4
+ + pandas==3.1.2
+ + pandas-market-calendars==5.7.0
+ + pluggy==1.7.0
+ + polars==2.2.0
+ + polars-runtime-32==2.2.0
+ + pyarrow==26.0.1
+ + pydantic==2.14.4
+ + pydantic-core==2.50.5
+ + pygments==2.21.0
+ + pyluach==2.3.0
+ + pytest==9.2.0
+ + python-dateutil==4.0.0
+ + ruff==0.17.6
+ + toolz==1.2.0
+ + typing-extensions==4.16.0
+ + typing-inspection==0.4.5
+ + tzdata==2026.6

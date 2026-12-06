@@ -1,4 +1,6 @@
-# Milestone A Deployment Drill Report
+# Historical Milestone A Deployment Drill Report
+
+The following records the previous operator's reported results. The extracted artifact and process are no longer retained, so this audit cannot independently verify these steps. Do not treat this historical report as current release qualification.
 
 - **Date (UTC)**: `2026-12-06T10:01:02Z` – `2026-12-06T10:01:03Z`
 - **Release Artifact**: `build/release/md_platform-1.0.0-contract-v1.0.tar.gz`
@@ -26,4 +28,4 @@
 
 ## Conclusion
 
-**DRILL_STATUS=PASS** — All 9 steps passed cleanly from the extracted release tarball.
+**Historical reported status: PASS. Current independent status: UNVERIFIABLE.** Re-run the drill from a newly built artifact before using it as a release gate.

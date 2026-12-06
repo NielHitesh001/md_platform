@@ -1,0 +1,38 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.12.0, pytest-9.2.0, pluggy-1.7.0 -- /Volumes/Niel/Market Data Collection Engine./.venv/bin/python3
+cachedir: .pytest_cache
+rootdir: /Volumes/Niel/Market Data Collection Engine.
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0
+collecting ... collected 27 items
+
+tests/test_adapters_http.py::test_tiingo_pagination_and_429_backoff PASSED [  3%]
+tests/test_adapters_http.py::test_tiingo_requires_api_key PASSED         [  7%]
+tests/test_adapters_http.py::test_fred_adapter_release_timestamps_and_missing_value_logged PASSED [ 11%]
+tests/test_adapters_http.py::test_fred_requires_api_key PASSED           [ 14%]
+tests/test_adapters_http.py::test_fred_release_schedule_uses_1330_utc_boundary PASSED [ 18%]
+tests/test_adapters_http.py::test_fred_fallback_uses_realtime_start_end_of_day PASSED [ 22%]
+tests/test_adapters_http.py::test_fred_fallback_uses_observation_date_end_of_day PASSED [ 25%]
+tests/test_adapters_http.py::test_http_errors_do_not_expose_query_secrets PASSED [ 29%]
+tests/test_adapters_http.py::test_http_retries_transient_server_failure_and_transport_error PASSED [ 33%]
+tests/test_cli.py::test_cli_init_ingest_csv_and_validate PASSED          [ 37%]
+tests/test_csv_ingest.py::test_csv_adapter_returns_canonical_and_report PASSED [ 40%]
+tests/test_csv_ingest.py::test_csv_ingest_is_idempotent_and_logs_failures PASSED [ 44%]
+tests/test_quality.py::test_duplicate_keys_triggered PASSED              [ 48%]
+tests/test_quality.py::test_ohlc_consistency_triggered PASSED            [ 51%]
+tests/test_quality.py::test_non_positive_prices_and_negative_volume_triggered PASSED [ 55%]
+tests/test_quality.py::test_calendar_gaps_triggered PASSED               [ 59%]
+tests/test_quality.py::test_unexplained_moves_triggered_and_split_explained PASSED [ 62%]
+tests/test_quality.py::test_run_quality_checks_logs_to_store_without_dropping PASSED [ 66%]
+tests/test_schema.py::test_create_database_from_scratch PASSED           [ 70%]
+tests/test_schema.py::test_config_reads_env_and_hides_secrets PASSED     [ 74%]
+tests/test_store.py::test_parquet_cache_roundtrip PASSED                 [ 77%]
+tests/test_store.py::test_as_of_excludes_future_fundamentals_and_handles_restatements PASSED [ 81%]
+tests/test_store.py::test_as_of_excludes_future_macro_and_handles_revisions PASSED [ 85%]
+tests/test_store.py::test_as_of_index_membership PASSED                  [ 88%]
+tests/test_store.py::test_adjust_prices_known_split PASSED               [ 92%]
+tests/test_store.py::test_adjust_prices_compounds_splits_and_ignores_dividends PASSED [ 96%]
+tests/test_store.py::test_upsert_is_idempotent PASSED                    [100%]
+
+============================== 27 passed in 1.01s ==============================

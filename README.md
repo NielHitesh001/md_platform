@@ -8,28 +8,34 @@ Ultra-low-latency C++20 market data collection, normalization, recovery, and dis
 
 ### Key Capabilities
 - **Multi-Venue Ingestion**: Header-only adapters for NASDAQ ITCH 5.0 (`itch_adapter.hpp`), CME MDP 3.0 (`mdp_adapter.hpp`), OPRA (`opra_adapter.hpp`), and LSE MITCH (`lse_mitch_adapter.hpp`), plus hardened MoldUDP64/UDP live & recorded-feed ingestion (`live_feed_ingest.hpp`).
-- **Deterministic Hot Path**: Lock-free SPSC rings, cache-line-aligned `CanonicalEnvelope` (128B), hot-symbol fast-lane isolation (`hot_symbol_isolation.hpp`), and zero hot-path heap allocations.
+- **Deterministic Hot Path**: Lock-free SPSC rings, cache-line-aligned `CanonicalEnvelope` (128B), and hot-symbol fast-lane routing (`hot_symbol_isolation.hpp`). The runtime currently has no per-partition worker threads. Zero-allocation behavior is a design invariant that still needs allocation-counter verification.
 - **Gap Detection & Recovery**: Sequence gap detection, `kFlagStale` marking, replay requests (`IReplayClient`), and reconciliation (`recovery_engine.hpp`).
-- **Production Runtime (`md_runtime`)**: Strict `key = value` configuration & safety validation (CPU pinning, NUMA alignment, contract version), embedded `/healthz`, `/readyz`, and Prometheus `/metrics` HTTP server (`runtime_http_server.hpp`), and `SIGTERM`/`SIGINT` graceful drain.
-- **Distribution & Archival**: Shared-memory IPC transport (`shm_ipc_transport.hpp`), conflation (`conflation_engine.hpp`), entitlements (`entitlements_gateway.hpp`), and rate-limited S3 object sink (`s3_object_sink.hpp`).
+- **Runtime (`md_runtime`)**: Strict `key = value` configuration and CPU/NUMA assignment validation, embedded `/healthz`, `/readyz`, and Prometheus `/metrics` HTTP server (`runtime_http_server.hpp`), and `SIGTERM`/`SIGINT` drain. The current binary records topology assignments but does not pin per-partition worker threads.
+- **Distribution & Archival**: Shared-memory IPC transport (`shm_ipc_transport.hpp`), conflation (`conflation_engine.hpp`), entitlements (`entitlements_gateway.hpp`), and a rate-limited S3 sink interface (`s3_object_sink.hpp`). The bundled runtime's archival transport rejects uploads and its replay client only logs requests; external persistence and replay are not production-ready.
 
-### Quick Start (Build, Test, Run, Package)
+### Quick Start (Build, Test, Package)
 
 ```bash
 # 1. Build md_runtime (Release, C++20)
 mkdir -p build
-c++ -std=c++20 -O3 -Wall -Wextra -Werror -Icpp/include \
+c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include \
     cpp/src/md_runtime_main.cpp -o build/md_runtime
 
-# 2. Verify version & run with sample production config
+# 2. Verify version & exercise one-shot startup
 ./build/md_runtime --version
-./build/md_runtime --config cpp/config/venue_equities.conf
+./build/md_runtime --oneshot --metrics
 
 # 3. Run the full C++20 regression & performance baseline suite (18/18 suites)
 python3 cpp/tests/run_regression_suite.py
 
 # 4. Build the reproducible release tarball (md_platform-1.0.0-contract-v1.0.tar.gz)
 python3 cpp/scripts/package_release.py --out-dir build/release
+```
+
+To run the service in the foreground, start it separately; it keeps running until you send `SIGINT` or `SIGTERM`:
+
+```bash
+./build/md_runtime --config cpp/config/venue_equities.conf
 ```
 
 ### Documentation & Validation
@@ -54,7 +60,7 @@ This project uses **Polars** instead of pandas for data transformations because 
 uv sync --python 3.12 --extra dev
 ```
 
-Set API keys via environment variables when using live HTTP adapters (never hardcoded or logged):
+Set API keys via environment variables when using live HTTP adapters. HTTP failure messages omit request URLs to avoid exposing credentials:
 
 ```bash
 export TIINGO_API_KEY="your-tiingo-key"
@@ -91,7 +97,7 @@ uv run ruff check .
    - `macro_series`: returns only rows with `released_at <= ts`, selecting the latest release per `(series_id, observation_date)`.
    - `index_membership` / `securities`: filters by `start_date <= ts.date() <= end_date` (or `valid_from` / `valid_to`, where `NULL` means open-ended).
    - `prices_daily`: filters by `date <= ts.date()` and `ingested_at <= ts`.
-3. **Conservative fallback for FRED release timestamps**: When FRED `/release/dates` provides release dates, observations are matched to the earliest release date on or after `observation_date` (at `13:30:00Z`). If no release schedule is returned, `realtime_start` (or `observation_date`) at `23:59:59Z` is used so data is never exposed earlier than its known availability.
+3. **Heuristic FRED release timestamps**: When FRED `/release/dates` provides dates, observations are matched to the earliest date on or after `observation_date` (at `13:30:00Z`). Otherwise `realtime_start` (or `observation_date`) at `23:59:59Z` is used. These fallback rules are tested as implemented but are not verified against actual FRED vintage availability; they can still create lookahead risk.
 4. **Raw prices vs. adjustments**: `prices_daily` stores raw OHLCV bars. `corporate_actions` stores splits (`value = new_shares / old_shares`, e.g. `4.0` for a 4-for-1 split), dividends, and mergers. Use `adjust_prices(prices_df, actions_df)` to derive split-adjusted prices.
 5. **No silent drops**: Invalid rows during adapter parsing or `validate` checks are logged to `quality_log` with `table_name`, `rule_name`, `offending_key`, `reason`, and `logged_at`.
 6. **Idempotent ingestion**: Loaders deduplicate by primary key and perform transactional `DELETE + INSERT` upserts so rerunning the same load produces the same database state.

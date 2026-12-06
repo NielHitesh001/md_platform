@@ -1,0 +1,14 @@
+Checked 19 bash blocks with ShellCheck 0.12.0
+cpp/docs/DEPLOYMENT_RUNTIME.md block 11:
+
+In - line 1:
+kill -TERM <pid>
+^-- SC1009 (info): The mentioned syntax error was in this simple command.
+               ^-- SC1073 (error): Couldn't parse this redirection. Fix to allow more checks.
+                ^-- SC1072 (error):  Fix any mentioned problems and try again.
+
+For more information:
+  https://www.shellcheck.net/wiki/SC1072 --  Fix any mentioned problems and t...
+  https://www.shellcheck.net/wiki/SC1073 -- Couldn't parse this redirection. ...
+  https://www.shellcheck.net/wiki/SC1009 -- The mentioned syntax error was in...
+

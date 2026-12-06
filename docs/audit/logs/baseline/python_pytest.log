@@ -1,0 +1,32 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.12.0, pytest-9.2.0, pluggy-1.7.0 -- /private/tmp/md_platform_audit/before/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /private/tmp/md_platform_audit/before
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0
+collecting ... collected 21 items
+
+tests/test_adapters_http.py::test_tiingo_pagination_and_429_backoff PASSED [  4%]
+tests/test_adapters_http.py::test_tiingo_requires_api_key PASSED         [  9%]
+tests/test_adapters_http.py::test_fred_adapter_release_timestamps_and_missing_value_logged PASSED [ 14%]
+tests/test_adapters_http.py::test_fred_requires_api_key PASSED           [ 19%]
+tests/test_cli.py::test_cli_init_ingest_csv_and_validate PASSED          [ 23%]
+tests/test_csv_ingest.py::test_csv_adapter_returns_canonical_and_report PASSED [ 28%]
+tests/test_csv_ingest.py::test_csv_ingest_is_idempotent_and_logs_failures PASSED [ 33%]
+tests/test_quality.py::test_duplicate_keys_triggered PASSED              [ 38%]
+tests/test_quality.py::test_ohlc_consistency_triggered PASSED            [ 42%]
+tests/test_quality.py::test_non_positive_prices_and_negative_volume_triggered PASSED [ 47%]
+tests/test_quality.py::test_calendar_gaps_triggered PASSED               [ 52%]
+tests/test_quality.py::test_unexplained_moves_triggered_and_split_explained PASSED [ 57%]
+tests/test_quality.py::test_run_quality_checks_logs_to_store_without_dropping PASSED [ 61%]
+tests/test_schema.py::test_create_database_from_scratch PASSED           [ 66%]
+tests/test_schema.py::test_config_reads_env_and_hides_secrets PASSED     [ 71%]
+tests/test_store.py::test_parquet_cache_roundtrip PASSED                 [ 76%]
+tests/test_store.py::test_as_of_excludes_future_fundamentals_and_handles_restatements PASSED [ 80%]
+tests/test_store.py::test_as_of_excludes_future_macro_and_handles_revisions PASSED [ 85%]
+tests/test_store.py::test_as_of_index_membership PASSED                  [ 90%]
+tests/test_store.py::test_adjust_prices_known_split PASSED               [ 95%]
+tests/test_store.py::test_upsert_is_idempotent PASSED                    [100%]
+
+============================= 21 passed in 20.22s ==============================

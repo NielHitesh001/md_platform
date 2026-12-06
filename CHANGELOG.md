@@ -2,6 +2,16 @@
 
 All notable changes to `md_platform` / `md_runtime` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Sanitized HTTP adapter failures so provider URLs and query-string API keys are not included in exceptions.
+- Added bounded retry handling for transport failures, HTTP 408, HTTP 429, and server errors.
+- Added C++ concurrent recovery handoff, race-free LVC snapshots, explicit cache-capacity overflow metrics, and strict warning flags to the regression/package builds.
+- Corrected the canonical header byte-size comment and the Python package version to match platform version 1.0.0.
+- Made release gzip metadata deterministic and corrected performance/allocation/archival language where evidence was absent or runtime behavior used a no-op transport.
+- Added point-in-time, FRED release fallback, and corporate-action edge case coverage, plus sanitizer CI jobs and repository security/contribution guidance.
+
 ## [1.0.0] - 2026-12-06 (Contract v1.0, Wire v1)
 
 ### Added
@@ -15,7 +25,7 @@ All notable changes to `md_platform` / `md_runtime` are documented in this file.
   - Embedded cold-path HTTP server (`/healthz`, `/readyz`, `/metrics`) bound to `127.0.0.1:9100` by default.
   - `SIGTERM`/`SIGINT` graceful drain and second-signal forced exit.
 - **Workstream 3 – Operational Readiness** (`cpp/docs/DEPLOYMENT_RUNTIME.md`, `cpp/config/venue_equities.conf`):
-  - Complete production runbook with copy-pasteable startup/curl commands, failure diagnosis table, clean restart guide, metric alert thresholds, and "First 15 Minutes in Production" checklist.
+  - Deployment runbook with copy-pasteable startup/curl commands, failure diagnosis table, clean restart guide, metric alert thresholds, and deployment-readiness checklist. The bundled runtime does not include S3 upload, exchange replay, or OS CPU-affinity implementations.
 - **Workstream 4 – Release Packaging & ADRs** (`cpp/scripts/package_release.py`, `cpp/docs/ADR_MILESTONE_A_RUNTIME.md`):
   - Reproducible release tarball `md_platform-1.0.0-contract-v1.0.tar.gz` with `include/`, `bin/md_runtime`, `config/`, `docs/`, `INSTALL.md`, `VERSION`, `MANIFEST`, and `MANIFEST.json`.
 

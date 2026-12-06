@@ -5,3 +5,5 @@
 - DuckDB `COPY ... TO ... (FORMAT PARQUET)` partition compaction for large multi-year `prices_daily` histories.
 - Exchange-specific trading-hour close timestamps for `prices_daily` point-in-time alignment.
 - Automated `securities` master resolution (ticker/FIGI/ISIN mapping over time).
+- Implement and verify a real S3-compatible transport, an exchange replay client, and OS-level worker affinity before production deployment.
+- Validate FRED fallback timestamps against provider vintages, and add allocation-counter coverage for hot-path guarantees.

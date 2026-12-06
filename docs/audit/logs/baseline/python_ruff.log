@@ -1,0 +1,52 @@
+E501 Line too long (116 > 100)
+  --> cpp/scripts/package_release.py:76:101
+   |
+74 | ```
+75 |
+76 | Stop cleanly with `SIGTERM` (`kill -TERM <pid>`). See `docs/DEPLOYMENT_RUNTIME.md` for the full operational runbook.
+   |                                                                                                     ^^^^^^^^^^^^^^^^
+77 | """,
+78 |         encoding="utf-8",
+   |
+
+E501 Line too long (107 > 100)
+  --> cpp/scripts/package_release.py:83:101
+   |
+82 | def main() -> int:
+83 |     parser = argparse.ArgumentParser(description="Package a versioned C++20 Market Data Platform release.")
+   |                                                                                                     ^^^^^^^
+84 |     parser.add_argument("--cxx", default=os.environ.get("CXX", "c++"), help="C++ compiler")
+85 |     parser.add_argument(
+   |
+
+E501 Line too long (101 > 100)
+  --> cpp/tests/run_regression_suite.py:79:101
+   |
+78 | def main() -> int:
+79 |     parser = argparse.ArgumentParser(description="Run C++20 latency & correctness regression suite.")
+   |                                                                                                     ^
+80 |     parser.add_argument("--cxx", default=os.environ.get("CXX", "c++"), help="C++ compiler")
+81 |     parser.add_argument(
+   |
+
+E501 Line too long (117 > 100)
+   --> cpp/tests/run_regression_suite.py:141:101
+    |
+139 |     print("\n=== Performance Regression Comparison ===")
+140 |     print(f"Allowed latency regression: +{max_reg_pct:.1f}%")
+141 |     print(f"{'Benchmark':<18} {'Ref ns/msg':>11} {'Cur ns/msg':>11} {'Delta %':>9} {'Cur msgs/s':>13} {'Status':>8}")
+    |                                                                                                     ^^^^^^^^^^^^^^^^^
+142 |     print("-" * 76)
+    |
+
+E501 Line too long (101 > 100)
+   --> cpp/tests/run_regression_suite.py:160:101
+    |
+158 |         status = "OK" if ok else "REGRESS"
+159 |         print(
+160 |             f"{name:<18} {ref_ns:11.4f} {cur_ns:11.4f} {delta_pct:+8.2f}% {cur_tps:13,d} {status:>8}"
+    |                                                                                                     ^
+161 |         )
+    |
+
+Found 5 errors.

@@ -2,8 +2,8 @@
 
 ## 1. Library vs. Runtime Separation
 
-- **Core Library (`cpp/include/`)**: Header-only C++20 (`md::hotpath`, `md::adapters`, `md::recovery`, `md::dist`, `md::archive`, `md::query`, `md::control`, `md::config`, `md::platform`, `md::ingest`). Contains zero `main()` entrypoints and zero hot-path heap allocations.
-- **Thin Runtime Layer (`cpp/src/md_runtime_main.cpp`)**: Parses CLI flags and key=value configuration, validates safety constraints (CPU pinning, NUMA alignment, contract version), wires UDP/recorded-feed ingestion, serves `/healthz`, `/readyz`, `/metrics` on a cold-path thread, and executes `graceful_shutdown_drain()` on `SIGTERM`/`SIGINT`.
+- **Core Library (`cpp/include/`)**: Header-only C++20 (`md::hotpath`, `md::adapters`, `md::recovery`, `md::dist`, `md::archive`, `md::query`, `md::control`, `md::config`, `md::platform`, `md::ingest`). Contains no `main()` entrypoint. Zero hot-path allocation is a design invariant without an allocation-counter test yet.
+- **Thin Runtime Layer (`cpp/src/md_runtime_main.cpp`)**: Parses CLI flags and key=value configuration, validates CPU/NUMA assignments, wires UDP/recorded-feed ingestion, serves `/healthz`, `/readyz`, `/metrics` on a cold-path thread, and calls `graceful_shutdown_drain()` on `SIGTERM`/`SIGINT`. The current runtime has no per-partition worker threads and records, but does not apply, CPU affinity. Its replay client only logs requests, and its archival transport rejects uploads; these gaps prevent production use.
 
 ---
 
@@ -11,7 +11,7 @@
 
 ```bash
 mkdir -p build
-c++ -std=c++20 -O3 -Wall -Wextra -Werror -Icpp/include \
+c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include \
     cpp/src/md_runtime_main.cpp -o build/md_runtime
 
 # Verify version & contract metadata
@@ -44,7 +44,7 @@ For a non-blocking one-shot verification with Prometheus snapshot printed to std
 ./build/md_runtime --config cpp/config/venue_equities.conf
 ```
 
-### 3.3 With Live UDP Feed & Explicit CPU Pinning
+### 3.3 With Live UDP Feed & CPU Assignment Validation
 
 ```bash
 ./build/md_runtime \
@@ -57,7 +57,7 @@ For a non-blocking one-shot verification with Prometheus snapshot printed to std
 ```
 
 > [!NOTE]
-> Use `--allow-overlapping-cores` only in constrained dev/test environments where fewer physical cores exist than `shared_partitions + fast_lane_partitions`. Production deployments must keep isolated, non-overlapping cores.
+> The current runtime validates and records the requested core assignments, but does not create per-partition threads or apply OS affinity. `--allow-overlapping-cores` relaxes validation; it does not pin threads.
 
 ### 3.4 With Recorded-Feed Replay
 
@@ -141,6 +141,7 @@ md_platform_sequence_gaps_total{venue_id="1"} 0
 | `md_platform_feed_connected` | `1` when UDP feed socket is bound or in standby | `== 0` for `> 5s` (Critical) | Feed socket failed or disconnected. |
 | `md_platform_unrecovered_gaps` | Active unrecovered sequence gap count | `> 0` for `> 15s` (Critical) | Gap did not reconcile via replay within SLA; downstream book is stale. |
 | `md_platform_sequence_gaps_total` | Cumulative detected sequence gaps | `increase(...[1m]) > 0` (Warn), `>= 5` in `5m` (Crit) | Indicates packet loss on NIC, switch, or OS receive buffer. |
+| `md_platform_lvc_insert_failures_total` | New instruments rejected because the fixed LVC table is full | `increase(...[1m]) > 0` (Critical) | Snapshot and book queries are unavailable for affected instruments; increase `MaxInstruments` and rebuild. |
 | `md_platform_ingest_parse_errors_total` | Malformed MoldUDP64 / ITCH datagrams rejected | `increase(...[1m]) > 0` (Warn) | Upstream framing corruption, wrong venue port, or protocol mismatch. |
 | `md_platform_ingest_os_drops_total` | Kernel UDP socket drops (`SO_RXQ_OVFL` on Linux; `0` on macOS) | `increase(...[1m]) > 0` (Critical) | OS socket buffer overflowing; increase `feed_rcvbuf_bytes` / `rmem_max`. |
 | `md_platform_max_dist_ring_fill_ratio` | Highest distribution ring fill (`0.0–1.0`) | `>= 0.80` (Warn), `>= 0.95` (Crit) | Edge consumers are lagging; at `0.95` `/readyz` flips to `503`. |
@@ -151,9 +152,9 @@ md_platform_sequence_gaps_total{venue_id="1"} 0
 
 ---
 
-## 6. Production Linux Core Pinning & NUMA Launch
+## 6. Linux Core Isolation Guidance (Not Applied by This Runtime)
 
-For deterministic sub-microsecond hot-path latency on Linux:
+These host settings may help a future pinned-worker deployment. The current runtime does not apply CPU affinity or NUMA memory binding. Measure any eventual implementation on the target host before setting an SLA:
 1. Isolate hot-path cores in kernel boot args: `isolcpus=2-9 nohz_full=2-9 rcu_nocbs=2-9`.
 2. Bind process memory to the NIC's local NUMA node:
    ```bash
@@ -170,7 +171,7 @@ For deterministic sub-microsecond hot-path latency on Linux:
 | **Socket bind failure** (`Failed to bind UDP feed socket`) | Check `stderr` for `errno` (`EADDRINUSE`, `EACCES`, `EADDRNOTAVAIL`). Run `lsof -iUDP:<port>` or `ss -ulnp \| grep <port>`. | Stop conflicting process or change `feed_port`/`feed_bind_ip`; for ports `< 1024`, grant `CAP_NET_BIND_SERVICE` or use `>= 1024`. |
 | **No packets received** (`ingest_packets_received_total == 0`) | Verify `udp_feed=` in startup banner. Confirm multicast group (`--feed-mcast`) and routing (`ip maddr show` / `netstat -gn`). Test loopback with `nc -u`. | Correct `feed_bind_ip`, `feed_port`, or `feed_multicast_group`; verify firewall/IGMP join on NIC. |
 | **Persistent gap / replay failure** (`unrecovered_gaps > 0`, `/readyz` `503`) | Check `stderr` for `[WARN] Replay requested` and `sequence_gaps_total` vs `ingest_os_drops_total`. Check NIC drops (`ethtool -S <iface>`). | Increase `feed_rcvbuf_bytes` (and OS `net.core.rmem_max`), verify replay TCP endpoint reachability, or fail over to Line B / standby. |
-| **Pinning failure** (`exit 3`, `NonexistentCpuCore` or `OverlappingCpuAffinity`) | Inspect `host_cores=` in error/startup log; check `nproc` / `sysctl -n hw.ncpu`. | Set `base_core` / `partition.<id>.cpu` within `[0, host_cores - 1]` with distinct cores (or `--allow-overlapping-cores` in dev only). |
+| **CPU assignment validation failure** (`exit 3`, `NonexistentCpuCore` or `OverlappingCpuAffinity`) | Inspect `host_cores=` in error/startup log; check `nproc` / `sysctl -n hw.ncpu`. | Set `base_core` / `partition.<id>.cpu` within `[0, host_cores - 1]` with distinct cores (or `--allow-overlapping-cores` in dev only). The runtime does not apply OS pinning. |
 | **Config validation failure** (`exit 2` or `exit 3`, `UnknownConfigKey` / `DuplicateConfigKey`) | Read `[ERROR] Configuration parse failed` or `Startup safety validation failed` message for exact key/line. | Fix typo, remove duplicate non-`entitlement` key, or fix out-of-range rate limit / partition count (`2S+1F` in default binary). |
 | **Contract mismatch** (`exit 3`, `ContractVersionMismatch`) | Compare `contract_version` in `.conf` against `./build/md_runtime --version`. | Update config `contract_version = 1.0` after verifying downstream consumers match contract `v1.0`, or deploy matching binary. |
 | **Metrics port in use** (`Failed to bind HTTP metrics/health server`) | Check `lsof -iTCP:9100` or `ss -tlnp \| grep 9100`. | Stop stale `md_runtime` instance or pass `--metrics-port <free_port>`. |
@@ -182,15 +183,16 @@ For deterministic sub-microsecond hot-path latency on Linux:
 
 1. **Send `SIGTERM`** to the running process:
    ```bash
-   kill -TERM <pid>
+   runtime_pid="$(pgrep -n -x md_runtime)"
+   kill -TERM "$runtime_pid"
    ```
    - `md_runtime` immediately logs `Shutdown signal (15) received; starting graceful_shutdown_drain...`
-   - Calls `platform->graceful_shutdown_drain(force_exit_timeout_ms)` which transitions `lifecycle` to `Draining` (`/readyz` returns `503`), halts ingress, drains distribution/archive rings, and logs:
-     `Graceful shutdown complete: rings_empty=true archival_flushed=true ...`
-   - Sending a **second** `SIGTERM`/`SIGINT` forces immediate exit (`_Exit(128 + sig)`).
+   - Calls `platform->graceful_shutdown_drain(...)` which transitions `lifecycle` to `Draining` (`/readyz` returns `503`), halts ingress, drains distribution/archive rings, and logs:
+     `Graceful shutdown complete: rings_empty=true archival_flushed=... ...`. The bundled runtime rejects S3 uploads, so archival data causes a failed drain and process exit code `5` until a real transport is configured.
+   - Sending a **second** `SIGTERM`/`SIGINT` forces immediate exit (`_Exit(128 + sig)`). The configured `force_exit_timeout_ms` is not currently enforced as a wall-clock deadline; a blocking external sink can extend the first-signal drain.
 2. **State Lost vs. State Recovered on Restart**:
-   - **Lost (ephemeral in-memory)**: Current LVC top-of-book snapshot, per-partition ring buffers (already drained on clean shutdown), and hot-symbol classification counters (warm up again from live traffic).
-   - **Preserved / Recovered**: Historical segments flushed to S3/object sink (`archival_flushed=true`), static config & entitlements in `.conf`, and sequence continuity via gap detection + replay on the next feed session.
+   - **Lost (ephemeral in-memory)**: Current LVC top-of-book snapshot, per-partition ring buffers, and hot-symbol classification counters.
+   - **Preserved**: Static config and entitlements in `.conf`. The bundled runtime has no durable S3 uploader or exchange replay client, so it cannot promise historical persistence or sequence continuity after restart.
 3. **Start the new/rolled-back binary**:
    ```bash
    ./build/md_runtime --config cpp/config/venue_equities.conf
@@ -199,7 +201,7 @@ For deterministic sub-microsecond hot-path latency on Linux:
 
 ---
 
-## 9. First 15 Minutes in Production (Checklist)
+## 9. Deployment Readiness Checklist (Requires External Production Integrations)
 
 1. Verify package checksums against `MANIFEST` (`shasum -a 256 -c MANIFEST` or `sha256sum -c MANIFEST`) and confirm `./bin/md_runtime --version` prints `md_runtime 1.0.0 (contract v1.0, wire v1)`.
 2. Run a dry-run config check (`./bin/md_runtime --config <conf> --oneshot --metrics`) and confirm exit code `0`.
@@ -209,7 +211,7 @@ For deterministic sub-microsecond hot-path latency on Linux:
 6. Confirm Prometheus is scraping `http://127.0.0.1:9100/metrics` and `md_platform_ingest_packets_received_total` is incrementing (when feed is active).
 7. Watch `md_platform_sequence_gaps_total`, `md_platform_unrecovered_gaps`, `md_platform_ingest_parse_errors_total`, and `md_platform_ingest_os_drops_total` for the first 5 minutes; all error/drop gauges should remain `0`.
 8. Confirm `md_platform_max_dist_ring_fill_ratio` and `md_platform_max_archive_ring_fill_ratio` remain `< 0.50` under steady-state market load.
-9. Confirm `md_platform_archive_upload_failures_total == 0` and S3 segments are landing in the configured prefix.
+9. With an externally supplied archival transport, confirm `md_platform_archive_upload_failures_total == 0` and S3 segments are landing in the configured prefix. The bundled runtime rejects these uploads.
 10. Document the active PID, config hash, and baseline scrape URL in the shift handoff log.
 
 ---
@@ -219,8 +221,8 @@ For deterministic sub-microsecond hot-path latency on Linux:
 ```bash
 python3 cpp/tests/run_regression_suite.py
 ```
-- **Correctness Gate**: All 18 `cpp/tests/test_*.cpp` suites and `md_runtime_main.cpp` must compile under `-std=c++20 -O3 -Wall -Wextra -Werror` and exit `0`.
-- **Performance Gate**: Compares `ns/msg` against [regression_baselines.json](file:///Volumes/Niel/Market%20Data%20Collection%20Engine./cpp/tests/regression_baselines.json) (`default_max_regression_pct: 35.0%`).
+- **Correctness Gate**: All 18 `cpp/tests/test_*.cpp` suites and `md_runtime_main.cpp` must compile under `-std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic` and exit `0`.
+- **Performance Gate**: Compares `ns/msg` against [regression_baselines.json](../tests/regression_baselines.json) (`default_max_regression_pct: 35.0%`). Results are host-specific and should not be treated as service-level latency guarantees.
 
 ---
 

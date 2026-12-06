@@ -1,0 +1,61 @@
+[WARN] S3 transport is unavailable; archival uploads will fail
+[INFO] === MarketDataPlatform Runtime Startup ===
+[INFO] version=1.0.0 contract=v1.0 wire=v1
+[INFO] config=<builtin-default> log_level=info
+[INFO] partitions=2S+1F host_cores=10 nic_numa=-1
+[INFO] pinning partition=0 role=shared cpu_core=-1 numa_node=-1
+[INFO] pinning partition=1 role=shared cpu_core=-1 numa_node=-1
+[INFO] pinning partition=2 role=fast_lane cpu_core=-1 numa_node=-1
+[INFO] http_endpoints=http://127.0.0.1:9100 (/healthz, /readyz, /metrics)
+[INFO] udp_feed=standby
+# TYPE md_platform_health_live gauge
+md_platform_health_live{venue_id="1"} 1.000000
+# TYPE md_platform_health_ready gauge
+md_platform_health_ready{venue_id="1"} 1.000000
+# TYPE md_platform_health_degraded gauge
+md_platform_health_degraded{venue_id="1"} 0.000000
+# TYPE md_platform_lifecycle_state gauge
+md_platform_lifecycle_state{venue_id="1"} 1.000000
+# TYPE md_platform_max_dist_ring_fill_ratio gauge
+md_platform_max_dist_ring_fill_ratio{venue_id="1"} 0.000000
+# TYPE md_platform_max_archive_ring_fill_ratio gauge
+md_platform_max_archive_ring_fill_ratio{venue_id="1"} 0.000000
+# TYPE md_platform_sequence_gaps_total counter
+md_platform_sequence_gaps_total{venue_id="1"} 0
+# TYPE md_platform_lvc_insert_failures_total counter
+md_platform_lvc_insert_failures_total{venue_id="1"} 0
+# TYPE md_platform_ab_divergences_total counter
+md_platform_ab_divergences_total{venue_id="1"} 0
+# TYPE md_platform_hot_symbol_migrations_total counter
+md_platform_hot_symbol_migrations_total{venue_id="1"} 0
+# TYPE md_platform_fast_lane_overloads_total counter
+md_platform_fast_lane_overloads_total{venue_id="1"} 0
+# TYPE md_platform_edge_backpressure_drops_total counter
+md_platform_edge_backpressure_drops_total{venue_id="1"} 0
+# TYPE md_platform_archive_events_consumed_total counter
+md_platform_archive_events_consumed_total{venue_id="1"} 0
+# TYPE md_platform_archive_segments_flushed_total counter
+md_platform_archive_segments_flushed_total{venue_id="1"} 0
+# TYPE md_platform_archive_bytes_uploaded_total counter
+md_platform_archive_bytes_uploaded_total{venue_id="1"} 0
+# TYPE md_platform_archive_upload_failures_total counter
+md_platform_archive_upload_failures_total{venue_id="1"} 0
+# TYPE md_platform_archive_rate_limit_deferrals_total counter
+md_platform_archive_rate_limit_deferrals_total{venue_id="1"} 0
+# TYPE md_platform_e2e_latency_bucket_le_1us counter
+md_platform_e2e_latency_bucket_le_1us{venue_id="1"} 0
+# TYPE md_platform_e2e_latency_bucket_le_5us counter
+md_platform_e2e_latency_bucket_le_5us{venue_id="1"} 0
+# TYPE md_platform_e2e_latency_bucket_le_10us counter
+md_platform_e2e_latency_bucket_le_10us{venue_id="1"} 0
+# TYPE md_platform_e2e_latency_bucket_le_50us counter
+md_platform_e2e_latency_bucket_le_50us{venue_id="1"} 0
+# TYPE md_platform_e2e_latency_bucket_le_100us counter
+md_platform_e2e_latency_bucket_le_100us{venue_id="1"} 0
+# TYPE md_platform_e2e_latency_bucket_le_500us counter
+md_platform_e2e_latency_bucket_le_500us{venue_id="1"} 0
+# TYPE md_platform_e2e_latency_bucket_inf counter
+md_platform_e2e_latency_bucket_inf{venue_id="1"} 0
+# TYPE md_platform_e2e_latency_count counter
+md_platform_e2e_latency_count{venue_id="1"} 0
+[INFO] Graceful shutdown complete: rings_empty=true archival_flushed=true packets_received=0 parse_errors=0

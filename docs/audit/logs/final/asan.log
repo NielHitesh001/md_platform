@@ -1,0 +1,42 @@
+All C++20 additional venue adapter checks passed!
+[PASS address] test_additional_venues.cpp
+All C++20 chaos & stress injection checks passed!
+[PASS address] test_chaos_stress.cpp
+All C++20 distribution transport checks passed!
+[PASS address] test_distribution_transport.cpp
+All end-to-end C++20 platform checks passed!
+[PASS address] test_e2e_platform.cpp
+All C++20 hot-path checks passed!
+[PASS address] test_hotpath.cpp
+All C++20 hot-path hardening checks passed!
+[PASS address] test_hotpath_hardening.cpp
+[ERROR] UdpDatagramSource: inet_pton(bind_ip) failed: invalid IPv4 address: Invalid argument (errno=22)
+[ERROR] UdpDatagramSource: inet_pton(multicast_group) failed: invalid IPv4 address: Invalid argument (errno=22)
+[WS1 Loopback+Recovery] total=1000 sent=982 dropped_sim=18 recv=982 bytes=56956 replay_reqs=12 srv_handled=12 elapsed_us=17457 os_drop_supported=false
+All C++20 live feed integration checks passed!
+[PASS address] test_live_feed_ingest.cpp
+Load/Soak passed: sent=1099782 m2m=1000008 elapsed=0.239543s throughput=4591165 msgs/sec
+[PASS address] test_load_soak.cpp
+All C++20 metrics export checks passed!
+[PASS address] test_metrics_exporter.cpp
+All next-component C++20 checks passed!
+[PASS address] test_next_components.cpp
+All C++20 operational completeness checks passed!
+[PASS address] test_operational_completeness.cpp
+[Baseline 2S+1F 0%-skew] sent=524969 throughput=3991099 msgs/sec (250.557 ns/msg)
+[Baseline 4S+2F 25%-skew] sent=524969 throughput=4762631 msgs/sec (209.968 ns/msg)
+[Baseline 8S+4F 50%-skew] sent=524969 throughput=5706513 msgs/sec (175.238 ns/msg)
+All C++20 performance baseline checks passed!
+[PASS address] test_perf_baselines.cpp
+All C++20 configuration & deployment checks passed!
+[PASS address] test_platform_config.cpp
+All C++20 query-path checks passed!
+[PASS address] test_query_path.cpp
+All C++20 regulatory audit PoC checks passed!
+[PASS address] test_regulatory_audit_poc.cpp
+All C++20 S3 object sink checks passed!
+[PASS address] test_s3_object_sink.cpp
+All C++20 multi-process SHM & socket IPC checks passed!
+[PASS address] test_shm_multiprocess.cpp
+All C++20 venue protocol adapter checks passed!
+[PASS address] test_venue_adapters.cpp

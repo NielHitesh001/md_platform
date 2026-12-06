@@ -1,0 +1,30 @@
+[PASS 01/18] test_additional_venues.cpp
+[PASS 02/18] test_chaos_stress.cpp
+[PASS 03/18] test_distribution_transport.cpp
+[PASS 04/18] test_e2e_platform.cpp
+[PASS 05/18] test_hotpath.cpp
+[PASS 06/18] test_hotpath_hardening.cpp
+[PASS 07/18] test_live_feed_ingest.cpp
+[PASS 08/18] test_load_soak.cpp
+[PASS 09/18] test_metrics_exporter.cpp
+[PASS 10/18] test_next_components.cpp
+[PASS 11/18] test_operational_completeness.cpp
+[PASS 12/18] test_perf_baselines.cpp
+[PASS 13/18] test_platform_config.cpp
+[PASS 14/18] test_query_path.cpp
+[PASS 15/18] test_regulatory_audit_poc.cpp
+[PASS 16/18] test_s3_object_sink.cpp
+[PASS 17/18] test_shm_multiprocess.cpp
+[PASS 18/18] test_venue_adapters.cpp
+[PASS RUNTIME] md_runtime_main.cpp compiled cleanly
+
+=== Performance Regression Comparison ===
+Allowed latency regression: +35.0%
+Benchmark           Ref ns/msg  Cur ns/msg   Delta %    Cur msgs/s   Status
+----------------------------------------------------------------------------
+2S+1F 0%-skew         105.6380    111.2750    +5.34%     8,986,739       OK
+4S+2F 25%-skew         60.4951     62.4857    +3.29%    16,003,668       OK
+8S+4F 50%-skew         37.5176     37.8803    +0.97%    26,398,923       OK
+Load/Soak              83.7466     80.3069    -4.11%    12,452,224       OK
+
+All correctness suites and latency baselines passed!
