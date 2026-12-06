@@ -1,6 +1,6 @@
 # Baseline and final verification
 
-Audit date: 2026-12-06. Baseline was run in a detached worktree at original `5eb8261`. Follow-up verification below reflects commits `e0d7731`, `ea9d7ad`, and `427d56c`. The historical `validation/*.txt` files are retained as previous run records; they contain no local usernames, absolute workspace paths, or machine hostnames. New follow-up results were run interactively and were not saved as raw logs. PASS means completed successfully in the named environment; NOT RUN means no reliable evidence is available.
+Audit date: 2026-12-06. Claims register: [CLAIMS.md](CLAIMS.md). Baseline was run in a detached worktree at original `5eb8261`. Follow-up verification includes commits `e0d7731`, `ea9d7ad`, `427d56c`, `f2ff499`, `5b3d86a`, `03118f6`, and `5d1ac8a`. Retained logs are under the repository-relative `docs/audit/logs/` path. Workstation and temporary local paths found in prior commits have been scrubbed from the current tree; see [HISTORY_EXPOSURE.md](HISTORY_EXPOSURE.md) for the immutable-history finding. New follow-up results were run interactively and were not saved as raw logs. PASS means completed successfully in the named environment; NOT RUN means no reliable evidence is available.
 
 ## Toolchain
 
@@ -19,7 +19,9 @@ Audit date: 2026-12-06. Baseline was run in a detached worktree at original `5eb
 | Platform | Build / regression / sanitizer coverage | Evidence status |
 |---|---|---|
 | macOS 15 (CI) | strict C++ build and regression suite; local host additionally ran strict build, regression, ASan, UBSan, and TSan | Local checks PASS; hosted macOS job has not run in this audit. |
-| Ubuntu 24.04 (CI) | pinned `g++-13` strict build, regression suite, ASan, UBSan, TSan, Linux affinity mask test, and `clang-tidy-18` job | Configured in `.github/workflows/ci.yml`; hosted run pending, so Linux execution is NOT YET VERIFIED. |
+| Ubuntu 24.04 (CI) | pinned `g++-13` strict build, regression suite, ASan, UBSan, TSan, Linux affinity mask test, and `clang-tidy-18` job | On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured. Hosted run pending, so Linux execution is NOT YET VERIFIED. |
+
+The workflow triggers on both `push` and `pull_request`. This report has no hosted run URL or checked-in hosted log, so it does not mark any GitHub-hosted job as passed.
 
 ## Commands and outcomes
 
@@ -29,16 +31,19 @@ Audit date: 2026-12-06. Baseline was run in a detached worktree at original `5eb
 | README strict C++ single-file build (`c++ -std=c++20 -O3 -Wall -Wextra -Werror ... md_runtime_main.cpp`) | PASS | PASS | Single-file command links successfully; final also adds `-Wshadow -Wconversion -Wpedantic` |
 | `./build/md_runtime --version` | PASS | PASS | version is `1.0.0`, contract `v1.0`, wire `v1` |
 | `./build/md_runtime --oneshot --metrics` | NOT RUN | PASS | starts HTTP and exits; no feed packets required |
-| `python3 cpp/tests/run_regression_suite.py` | PASS | PASS | Baseline had 18 programs; follow-up discovers 21 programs, including allocation, affinity, and deadline tests. Follow-up worst benchmark delta +27.86%, within the host-specific +35% gate. |
+| `python3 cpp/tests/run_regression_suite.py` | PASS (18 at baseline) | PASS (21 current) | The command prints `[PASS NN/21]` for the 21 discovered C++ test programs. Latest local run worst benchmark delta +24.98%, within the host-specific +35% gate. |
+| `test_hotpath_allocations.cpp` | NOT PRESENT | PASS locally (macOS counter) | Current regression suite includes 1,000 steady-state iterations on each of two partitions. macOS counts global C++ allocation operators; Linux adds `malloc`/`calloc`/`realloc`/`free` linker wrappers, but that instrumentation awaits Linux CI. |
+| `test_os_affinity.cpp` | NOT PRESENT | PARTIALLY VERIFIED | Compiles on macOS, whose validation-only branch does not assert OS affinity. Linux test pins a worker, performs work, then reads back the mask inside that thread; hosted execution pending. |
+| `test_shutdown_deadline.cpp` | NOT PRESENT | PASS | Child process blocks indefinitely; test asserts exit code 6, the queued/unflushed-data-loss warning, and 100 ms–2 s elapsed time. |
 | `python3 cpp/scripts/package_release.py` | PASS | PASS | final manifest includes 39 staged files; package output checked twice for deterministic hash |
 | `uv run pytest -v` | PASS (21) | PASS (27 passed, 2 skipped) | Live Tiingo/FRED tests are skipped because credentials were not supplied; other tests cover adapter retry/redaction, FRED boundary, split, and idempotence behavior. |
 | `uv run ruff check .` | FAIL (5 E501) | PASS | all checks passed |
 | `uv run marketdata init` | PASS | PASS | local DuckDB initialization |
 | `uv run marketdata ingest --source csv --file tests/fixtures/prices_sample.csv` | PASS | PASS | local CSV path; no live API credentials involved |
 | `uv run marketdata validate` | PASS | PASS | final reports zero issues for fixture data |
-| `python3 cpp/tests/run_sanitizers.py address` | NOT RUN | PASS | separate ASan build for all 18 programs and runtime compilation |
-| `python3 cpp/tests/run_sanitizers.py undefined` | NOT RUN | PASS | separate UBSan build for all 18 programs and runtime compilation |
-| `python3 cpp/tests/run_sanitizers.py thread` | FAIL (8 races) | PASS | original reported races in recovery state/partition ownership; final full TSan suite includes live UDP, concurrent HTTP metrics and archive failure path |
+| `python3 cpp/tests/run_sanitizers.py address` | NOT RUN | PASS | Separate ASan build for all 21 programs and runtime compilation. |
+| `python3 cpp/tests/run_sanitizers.py undefined` | NOT RUN | PASS | Separate UBSan build for all 21 programs and runtime compilation. |
+| `python3 cpp/tests/run_sanitizers.py thread` | FAIL (8 races) | PARTIALLY RESOLVED | Local macOS TSan run passed all 21 programs and runtime integration. Linux TSan job is configured but has no hosted run result linked here, so overall cross-platform status remains partial. |
 | ShellCheck all fenced Markdown Bash blocks | FAIL (1 invalid `kill -TERM <pid>` example) | PASS | final helper passed all fenced Bash blocks |
 | ShellCheck `.sh` files | PASS (none found) | PASS (none found) | inventory contains no shell script files; Python helper invokes ShellCheck for Markdown blocks |
 | Relative Markdown links | PASS | PASS | checked referenced relative paths exist |
@@ -51,6 +56,7 @@ Audit date: 2026-12-06. Baseline was run in a detached worktree at original `5eb
 - The final TSan integration deliberately verifies unavailable archival writes: runtime exits with code 5 and reports `archival_flushed=false` when archival data is queued. A successful production S3 drain is not claimed.
 - Replay over TCP, actual S3 persistence, live provider behavior, and per-partition runtime worker threads remain unimplemented or unverified. Linux affinity code is implemented and has a mask-verification test, but awaits Linux CI execution. macOS remains validation-only.
 - Allocation counting now passes for warmed SPSC push/pop, envelope construction, and partition fan-out. This does not cover every adapter, recovery, runtime, or library path; broader zero-allocation behavior is unverified.
+- The local macOS allocation test counts global C++ allocation operators only. The Linux build adds GNU ld wrappers for `malloc`, `calloc`, `realloc`, and `free`; that Linux instrumentation is configured for CI and awaits hosted execution.
 - `force_exit_timeout_ms` is enforced with a process-level watchdog. A blocked shutdown exits abruptly with code 6; this does not guarantee persistence of queued data.
 - FRED release timestamp fallback tests verify current heuristics, not actual vintage publication availability.
 - No dependency was added. `pyproject.toml` remains aligned to the existing C++ platform release version `1.0.0`.

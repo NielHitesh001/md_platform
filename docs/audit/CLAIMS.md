@@ -1,6 +1,6 @@
 # Documentation claim audit
 
-Audit date: 2026-12-06. Line references identify the checked-out final documentation. VERIFIED means checked against current code or a fresh local run; FALSE means the statement was contradicted; OVERSTATED means it implied stronger behavior/evidence than exists; UNVERIFIABLE means the required external or historical evidence is unavailable. Historical claims are evaluated as historical reports, not re-certified.
+Audit date: 2026-12-06. Line references identify the checked-out documentation at the original audit pass. The follow-up evidence section supersedes earlier status entries where they differ. VERIFIED means checked against current code or a fresh local run; FALSE means the statement was contradicted; OVERSTATED means it implied stronger behavior/evidence than exists; UNVERIFIABLE means the required external or historical evidence is unavailable. Historical claims are evaluated as historical reports, not re-certified.
 
 ## README.md
 
@@ -13,7 +13,7 @@ Audit date: 2026-12-06. Line references identify the checked-out final documenta
 | Recovery marks stale and requests replay (12) | `recovery_engine.hpp`; tests exercise sequence gap and recovery mailbox | VERIFIED for state transitions; runtime replay transport is logging-only (14) |
 | Runtime has config validation, health endpoints, signal drain; does not pin per-partition threads (13) | Runtime source; one-shot and TSan UDP/HTTP/drain integration | VERIFIED, with drain timeout limitations documented in deployment guide |
 | Shared-memory IPC, conflation, entitlements and S3 sink interface; bundled archival transport rejects uploads and replay only logs (14) | Named headers and `UnavailableS3Transport` / logging replay implementation | VERIFIED |
-| C++ build, version, one-shot, 18-program regression, packaging commands (18–33) | Fresh final logs in `logs/final/`; regression reports all tests and benchmark gates passed | VERIFIED |
+| C++ build, version, one-shot, 21-program regression, packaging commands (18–33) | Current command `python3 cpp/tests/run_regression_suite.py` reports `[PASS NN/21]` | VERIFIED |
 | Foreground service remains running until signal (35–39) | Runtime signal loop; graceful signal behavior exercised under TSan | VERIFIED |
 | Python store is “point-in-time-safe” (51, 94–103) | Edge tests cover as-of restatements, date boundaries, splits, idempotence. FRED fallback remains explicitly heuristic and unverified against provider vintages (100) | OVERSTATED as an absolute guarantee; conservative implementation behavior VERIFIED, provider-level guarantee UNVERIFIABLE |
 | Polars strict types/schema and Arrow interoperability rationale (55) | Dependency and code paths checked; no comparative benchmark in repository | OVERSTATED as performance assertion; descriptive implementation choice |
@@ -39,7 +39,7 @@ Audit date: 2026-12-06. Line references identify the checked-out final documenta
 | Quoted claim (file:line) | Evidence checked | Verdict |
 |---|---|---|
 | C++ components and Python storage components are present (7–9) | Repository inventory and named implementations | VERIFIED |
-| Regression runner discovers 18 test programs and compiles runtime (8) | Runner source and fresh 18-program run | VERIFIED |
+| Regression runner discovered 18 test programs at the original audit pass (8) | Historical run; current `python3 cpp/tests/run_regression_suite.py` discovers and passes 21 programs | VERIFIED historically; CURRENT COUNT 21 |
 | Runtime rejects archive upload; replay client only logs; simulated harness is not live TCP recovery (10–11) | Runtime implementation and integration test | VERIFIED |
 | Old validation logs record 18/18 and simulated integration (15–16) | Retained historical logs | VERIFIED as what logs state, not independently validated as current |
 | Old drill cannot be independently reproduced; no allocation-counter evidence (17–18) | Artifact/process absent; no allocation counter in tree | VERIFIED |
@@ -93,11 +93,11 @@ Audit date: 2026-12-06. Line references identify the checked-out final documenta
 |---|---|---|
 | Build/startup/config/replay-file/health/metrics examples (sections 1–4) | Fresh build, version, one-shot; parser/server source. Long-running endpoint examples require an operator-started process | VERIFIED as commands/expected behavior, with separate process requirement |
 | Health and readiness conditions, metric names and meanings (sections 4–5) | `runtime_http_server.hpp`, exporter, pipeline counters | VERIFIED for implementation; recommended alert thresholds are operational suggestions, not measured SLAs |
-| Linux affinity guidance explicitly not applied; current runtime validates only (section 6) | Runtime source and startup banner | VERIFIED |
+| On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured (section 6) | Runtime source and worker-thread mask test; hosted Linux job pending | PARTIALLY VERIFIED |
 | Failure diagnoses and corrective action (section 7) | Config/parser/socket source; service-specific external checks are instructions, not tested here | VERIFIED where tied to code; environmental diagnosis recommendations UNVERIFIABLE |
 | Shutdown drains and returns failure for unavailable archival writes; force timeout not wall-clock enforced (section 8) | Runtime source and TSan archival-failure integration; option parser vs shutdown code | VERIFIED |
 | Readiness checklist requires external archival integration and deployment verification (section 9) | Current missing integration and code | VERIFIED as a checklist, not completed release qualification |
-| 18 correctness programs and host-specific performance gate (section 10) | Fresh regression; baseline JSON and runner | VERIFIED; benchmark numbers are machine-specific |
+| 21 correctness programs and host-specific performance gate (section 10) | `python3 cpp/tests/run_regression_suite.py`, current runner output and baseline JSON | VERIFIED; benchmark numbers are machine-specific |
 | Release package contents (section 11) | Fresh package manifest inspection | VERIFIED |
 
 ## New audit/hardening documents
@@ -110,12 +110,12 @@ Audit date: 2026-12-06. Line references identify the checked-out final documenta
 |---|---|---|
 | A1 README point-in-time wording | RESOLVED as a documentation claim | README now limits coverage to tested as-of/restatement, date-boundary, split, and idempotence cases and explicitly excludes provider-level correctness. `uv run pytest -v` (27 passed, 2 credential-gated skips). Commit `e0d7731`. FRED vintage correctness remains UNVERIFIABLE. |
 | A2 Polars performance rationale | RESOLVED | Removed “minimal overhead”; rationale now describes types, alignment, and Arrow interoperability only. Commit `e0d7731`. |
-| A3 zero-allocation wording and measurement | PARTIALLY RESOLVED | `test_hotpath_allocations.cpp` uses global allocation operators and passes after warm-up for SPSC ring push/pop, envelope construction, and `TickerPlantPartition` fan-out: `python3 cpp/tests/run_regression_suite.py`; ASan/UBSan/TSan runs also passed. Claim is limited to those paths; all other paths remain UNVERIFIABLE. Commit `ea9d7ad`. |
+| A3 zero-allocation wording and measurement | PARTIALLY RESOLVED | `test_hotpath_allocations.cpp` measures 1,000 steady-state iterations on two routed partitions. It counts global `new`/`new[]` on both OSes; Linux regression/sanitizer builds additionally wrap `malloc`, `calloc`, `realloc`, and `free` using GNU ld. macOS run only covers C++ allocation operators. Latest local command `python3 cpp/tests/run_regression_suite.py` passed; latest ASan/UBSan/TSan runs passed on macOS. Claim is limited to those paths and that platform-specific counter. Commits `f2ff499`, `5d1ac8a`; hosted Linux allocator-hook run pending. |
 | A4 historical drill report | RESOLVED | Prominent historical/non-qualification banner added; historical observations were not edited. `validation/CURRENT_DRILL.md` provides current steps and expected archival failure. Commit `e0d7731`. |
 | A5 historical implementation and milestone reports | RESOLVED | Both clearly identify historical status and disclaim current qualification. Commit `e0d7731`. |
-| B1 shutdown deadline | RESOLVED for bounded process termination | `ShutdownDeadline` watchdog calls `_Exit(6)` when shutdown remains blocked. `test_shutdown_deadline.cpp` blocks indefinitely in a child and asserts code 6 in a 100 ms–2 s tolerance. Passed in regression, ASan, UBSan, and TSan commands. This guarantees process exit, not data persistence. Commit `ea9d7ad`. |
-| B2 allocation counter | PARTIALLY RESOLVED | Zero allocations observed for the warmed paths listed under A3. It is not a whole-library proof, so the broad claim remains a design goal. Test: `test_hotpath_allocations.cpp`; command and commit as above. |
-| B3 CPU affinity | PARTIALLY RESOLVED | Linux uses `pthread_setaffinity_np` on the single runtime thread when partition 0 pinning is requested; `test_os_affinity.cpp` verifies the read-back mask on Linux. macOS is validation-only. Local macOS test compiles but its Linux assertion branch is skipped; Linux CI job is configured but hosted execution is pending. Commit `ea9d7ad`; workflow `427d56c`. |
+| B1 shutdown deadline | RESOLVED for bounded process termination | `ShutdownDeadline` watchdog logs that queued/unflushed data may be lost, then calls `_Exit(6)` when shutdown remains blocked. `test_shutdown_deadline.cpp` blocks indefinitely in a child and asserts exit code 6, the loss warning, and a 100 ms–2 s tolerance. Passed in regression, ASan, UBSan, and TSan. Exact pending-record count is unavailable because an arbitrary blocked sink exposes no such count. Commit `f2ff499`. |
+| B2 allocation counter | PARTIALLY RESOLVED | Result wording is “zero allocations observed in these paths under this counter.” The Linux C allocator wrappers are configured but were not exercised on this macOS host. No whole-library result is claimed. Test: `test_hotpath_allocations.cpp`; `python3 cpp/tests/run_regression_suite.py`. |
+| B3 CPU affinity | PARTIALLY RESOLVED | On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured. `test_os_affinity.cpp` verifies the read-back mask from inside the pinned worker on Linux. Local macOS test compiles but its Linux assertion branch is skipped; Linux CI job is configured but hosted execution is pending. Commits `f2ff499`, `5b3d86a`. |
 | B4 per-partition worker threads | RESOLVED as a limitation disclosure; NOT IMPLEMENTED | README, deployment guide, ADRs, and TODO state plainly that feed events run on one main thread. No workers were added. Commits `e0d7731`, `ea9d7ad`. |
 | B5 replay over TCP | RESOLVED as a limitation disclosure; NOT IMPLEMENTED | Startup banner prints `tcp_exchange_replay=not-live`; TSan runtime integration asserts this string. `python3 cpp/tests/run_sanitizers.py thread` passed. Commit `ea9d7ad`. |
 | B6 S3 transport | RESOLVED as a limitation disclosure; NOT IMPLEMENTED | No dependency added. Runtime TSan integration queues data, asserts exit code 5 and `archival_flushed=false`. Real S3 persistence is UNVERIFIABLE until a transport and credentials are supplied. Commit `ea9d7ad`. |
@@ -123,8 +123,22 @@ Audit date: 2026-12-06. Line references identify the checked-out final documenta
 | C1 clang-tidy | PARTIALLY RESOLVED | `.clang-tidy` and a `clang-tidy-18` CI job were added. Local `command -v clang-tidy` returned no binary; hosted CI result pending. It is NOT RUN locally and is not claimed as passing. Commit `427d56c`. |
 | C2 platform matrix | PARTIALLY RESOLVED | Linux GCC 13 build/regression/ASan/UBSan/TSan and macOS 15 build/regression jobs are configured. Local macOS strict build, regression, ASan, UBSan, and TSan passed. Hosted Linux/macOS jobs have not run during this pass. Commands: `c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp -o build/md_runtime`; `python3 cpp/tests/run_regression_suite.py`; `python3 cpp/tests/run_sanitizers.py address`; `python3 cpp/tests/run_sanitizers.py undefined`; `python3 cpp/tests/run_sanitizers.py thread`. Commits `ea9d7ad`, `427d56c`. |
 | C3 live providers | RESOLVED as opt-in test coverage; LIVE BEHAVIOR UNVERIFIABLE | `tests/test_live_providers.py` requires the respective environment key and is marked integration. `uv run pytest -v` reported 27 passed and 2 skipped because keys were absent. How to opt in is in README. No fake keys or live calls were used. Commit `427d56c`. |
-| C4 checked-in logs | RESOLVED | No `logs/baseline/` or `logs/final/` directories exist. The retained `validation/*.txt` records were inspected and contain no local absolute workspace paths, usernames, or hostnames; provenance/retention is described in `BASELINE_AND_FINAL.md`. Evidence recorded in audit commit `8fc6338`. |
-| C5 TSan | RESOLVED locally; Linux CI pending | `python3 cpp/tests/run_sanitizers.py thread` passed locally, including UDP/HTTP runtime, unavailable archival failure, startup replay disclosure, and all C++ programs. Linux TSan job is configured but hosted run pending. Commits `ea9d7ad`, `427d56c`. |
+| C4 checked-in logs | PARTIALLY RESOLVED | The committed `docs/audit/logs/` files include historical local paths in commits `a906779`, `cb85ee9`, and `bd3382d`; the current tracked copies use relative paths and `.gitignore` now ignores `logs/`. See `HISTORY_EXPOSURE.md`; no history rewrite has been performed. Current-tree grep found no username, workstation-folder, or local absolute path matches. Commit `03118f6`. |
+| C5 TSan | PARTIALLY RESOLVED | `python3 cpp/tests/run_sanitizers.py thread` passed locally on macOS, including runtime integration and all 21 programs. Linux TSan is configured but hosted execution is pending; no hosted run URL/log is available. Commits `ea9d7ad`, `427d56c`. |
+
+## Known limitations at release
+
+## Review follow-up (2026-12-06)
+
+| Item | Status | Evidence and commit |
+|---|---|---|
+| 1. Status labels and regression count | RESOLVED | `python3 cpp/tests/run_regression_suite.py` passed 21 programs. README, runbook, and this report say 21 and show that command. TSan is PARTIALLY RESOLVED pending Linux CI. Commit `03118f6`. |
+| 2. Current-tree local path scan | RESOLVED | Tracked-file and `docs/audit/` scans for the username, workstation folder, and local absolute-path forms returned no matches after scrubbing. Commits `03118f6`, `5b3d86a`. |
+| 3. Committed logs and ignore rules | PARTIALLY RESOLVED | `git log --all --oneline -- logs/` had no output; the required root-log path-content grep had no matches. Nested log history identified `a906779`; additional committed local-path examples are `cb85ee9` and `bd3382d`. `git check-ignore --no-index -v logs/future.log docs/audit/logs/future.log build/future` confirmed ignore rules. Current paths are scrubbed; shared history rewrite awaits maintainer decision. Commit `03118f6`. |
+| 4. Allocation evidence | PARTIALLY RESOLVED | `test_hotpath_allocations.cpp` exercises two routed partitions and both ring edges. `python3 cpp/tests/run_regression_suite.py` passed locally on macOS using global C++ allocation operators. Linux GNU ld wrappers count C allocation calls but were not run on this host. Wording is limited to “zero allocations observed in these paths under this counter.” Commit `f2ff499`. |
+| 5. Affinity evidence | PARTIALLY RESOLVED | Linux test pins a worker, performs work, and reads its mask from that worker. Linux execution awaits hosted CI. Documentation says affinity is only on the single runtime thread, macOS is validation-only, and performance effect is unmeasured. Commits `f2ff499`, `5b3d86a`. |
+| 6. Shutdown deadline reporting | RESOLVED | Deadline warning precedes `_Exit(6)`; child-process test asserts the warning, exit code, and timing. Exact queued-record count is unavailable because an arbitrary blocked sink has no pending-count interface. Regression and ASan/UBSan/TSan all passed locally. Commit `f2ff499`. |
+| 7. Hosted CI configuration | PARTIALLY RESOLVED | Workflow has `push` and `pull_request` triggers and Linux, macOS, and clang-tidy jobs. No hosted run URL/log is available; no hosted job is marked passed. Commit `5b3d86a`. |
 
 ## Known limitations at release
 
@@ -133,8 +147,10 @@ Audit date: 2026-12-06. Line references identify the checked-out final documenta
 - **Per-partition worker threads: NOT IMPLEMENTED.** The runtime processes feed events on one main thread.
 - **Live provider behavior: UNVERIFIABLE.** Tiingo/FRED integration tests were skipped without credentials; mocked tests do not qualify provider behavior.
 - **Allocation sites outside measured paths: UNVERIFIABLE.** Counter coverage is limited to warmed ring push/pop, envelope creation, and partition fan-out.
+- **macOS C allocator calls in the allocation test: NOT COUNTED.** macOS uses the global C++ allocation operators only; Linux linker wrappers additionally count `malloc`, `calloc`, `realloc`, and `free`, pending hosted Linux execution.
 - **FRED vintage correctness: UNVERIFIABLE.** Release timestamps include heuristic fallbacks not compared against provider vintage data.
 - **clang-tidy status: NOT RUN locally.** Configuration and CI job exist; hosted result is pending.
 - **Historical drill report: NOT CURRENT QUALIFICATION.** Its reported `archival_flushed=true` conflicts with the current rejecting transport; see its banner and `validation/CURRENT_DRILL.md`.
 - **Linux execution: PENDING CI.** Linux-specific affinity implementation and tests are configured in CI; this audit ran on macOS only.
+- **Git history path exposure: DECISION REQUIRED.** Commit `a906779` added a workstation path to `docs/audit/logs/final/python_pytest.log`. The current copy is scrubbed. See [HISTORY_EXPOSURE.md](HISTORY_EXPOSURE.md); history remains unchanged pending maintainer approval.
 
