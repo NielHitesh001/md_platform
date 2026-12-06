@@ -1,6 +1,6 @@
 # md_platform (`md_runtime` + `marketdata`)
 
-Ultra-low-latency C++20 market data collection, normalization, recovery, and distribution platform (`md_platform` / `md_runtime` **v1.0.0**, Contract **v1.0**, Wire **v1**), paired with a point-in-time-safe Python `marketdata` analytical store.
+Low-latency C++20 market data collection, normalization, recovery, and distribution platform (`md_platform` / `md_runtime` **v1.0.0**, Contract **v1.0**, Wire **v1**), paired with a Python `marketdata` analytical store whose tests cover selected point-in-time query and adjustment cases.
 
 ---
 
@@ -8,9 +8,9 @@ Ultra-low-latency C++20 market data collection, normalization, recovery, and dis
 
 ### Key Capabilities
 - **Multi-Venue Ingestion**: Header-only adapters for NASDAQ ITCH 5.0 (`itch_adapter.hpp`), CME MDP 3.0 (`mdp_adapter.hpp`), OPRA (`opra_adapter.hpp`), and LSE MITCH (`lse_mitch_adapter.hpp`), plus hardened MoldUDP64/UDP live & recorded-feed ingestion (`live_feed_ingest.hpp`).
-- **Deterministic Hot Path**: Lock-free SPSC rings, cache-line-aligned `CanonicalEnvelope` (128B), and hot-symbol fast-lane routing (`hot_symbol_isolation.hpp`). The runtime currently has no per-partition worker threads. Zero-allocation behavior is a design invariant that still needs allocation-counter verification.
+- **Deterministic Hot Path**: Lock-free SPSC rings, cache-line-aligned `CanonicalEnvelope` (128B), and hot-symbol fast-lane routing (`hot_symbol_isolation.hpp`). The runtime currently has no per-partition worker threads. Zero allocation is a design goal; allocation-counter evidence is pending.
 - **Gap Detection & Recovery**: Sequence gap detection, `kFlagStale` marking, replay requests (`IReplayClient`), and reconciliation (`recovery_engine.hpp`).
-- **Runtime (`md_runtime`)**: Strict `key = value` configuration and CPU/NUMA assignment validation, embedded `/healthz`, `/readyz`, and Prometheus `/metrics` HTTP server (`runtime_http_server.hpp`), and `SIGTERM`/`SIGINT` drain. The current binary records topology assignments but does not pin per-partition worker threads.
+- **Runtime (`md_runtime`)**: Strict `key = value` configuration and CPU/NUMA assignment validation, embedded `/healthz`, `/readyz`, and Prometheus `/metrics` HTTP server (`runtime_http_server.hpp`), and `SIGTERM`/`SIGINT` drain. The current binary has no per-partition worker threads; affinity behavior is platform-specific and documented in the runbook.
 - **Distribution & Archival**: Shared-memory IPC transport (`shm_ipc_transport.hpp`), conflation (`conflation_engine.hpp`), entitlements (`entitlements_gateway.hpp`), and a rate-limited S3 sink interface (`s3_object_sink.hpp`). The bundled runtime's archival transport rejects uploads and its replay client only logs requests; external persistence and replay are not production-ready.
 
 ### Quick Start (Build, Test, Package)
@@ -25,7 +25,7 @@ c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/
 ./build/md_runtime --version
 ./build/md_runtime --oneshot --metrics
 
-# 3. Run the full C++20 regression & performance baseline suite (18/18 suites)
+# 3. Run all discovered C++20 regression programs and performance baseline checks
 python3 cpp/tests/run_regression_suite.py
 
 # 4. Build the reproducible release tarball (md_platform-1.0.0-contract-v1.0.tar.gz)
@@ -48,11 +48,11 @@ To run the service in the foreground, start it separately; it keeps running unti
 
 ## Python Analytical Store (`marketdata`)
 
-A local, single-machine, point-in-time-safe market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic.
+A local, single-machine market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic. Tests cover selected as-of restatement, date-boundary, split-adjustment, and idempotence cases. FRED release timestamps use a heuristic fallback that has not been checked against provider vintage data; these tests do not establish provider-level point-in-time correctness.
 
 ## Why Polars
 
-This project uses **Polars** instead of pandas for data transformations because it enforces strict column types/schemas, avoids implicit index alignment bugs, and interoperates with DuckDB and Parquet via Apache Arrow with minimal overhead. (`pandas_market_calendars` outputs are converted directly to Python `date` sets.)
+This project uses **Polars** instead of pandas for data transformations because it provides strict column types/schemas, avoids implicit index alignment bugs, and interoperates with DuckDB and Parquet via Apache Arrow. (`pandas_market_calendars` outputs are converted directly to Python `date` sets.)
 
 ## Setup
 

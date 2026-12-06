@@ -1,5 +1,7 @@
 # Historical Milestone A Deployment Drill Report
 
+> **HISTORICAL REPORT — NOT CURRENT QUALIFICATION.** This records a previous operator's observations. Its reported archival success (`archival_flushed=true`) does not hold for the current bundled transport, which rejects uploads. Do not use this report as evidence of current archival behavior or release qualification. See [CURRENT_DRILL.md](CURRENT_DRILL.md) for the current procedure and expected archival failure.
+
 The following records the previous operator's reported results. The extracted artifact and process are no longer retained, so this audit cannot independently verify these steps. Do not treat this historical report as current release qualification.
 
 - **Date (UTC)**: `2026-12-06T10:01:02Z` – `2026-12-06T10:01:03Z`

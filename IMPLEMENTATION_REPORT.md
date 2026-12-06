@@ -1,5 +1,7 @@
 # Milestone A Implementation Report (Historical)
 
+**Historical status only; this is not current release qualification.** The implementation inventory below describes repository contents, and the historical results are not re-certified by this report.
+
 This report summarizes what the repository contains. It does not certify production readiness. Historical run logs are retained under `validation/`; they are evidence of those recorded runs, not a substitute for repeating them on a release artifact.
 
 ## Implemented components
