@@ -17,7 +17,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes g++-13=13.3.0-6ubuntu2~24.04.1
       - name: Build runtime with warnings as errors
-        run: g++-13 -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp -o /tmp/md_runtime
+        run: |
+          mkdir -p build
+          g++-13 -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp -o build/md_runtime
       - name: Run C++ regression suite
         env:
           CXX: g++-13
@@ -51,7 +53,9 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Build runtime with strict warnings
-        run: c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp -o /tmp/md_runtime
+        run: |
+          mkdir -p build
+          c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp -o build/md_runtime
       - name: Run C++ regression suite
         run: python3 cpp/tests/run_regression_suite.py
 
