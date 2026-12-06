@@ -1,25 +1,157 @@
-# Deployment & Runtime Packaging Guide
+# Deployment & Operational Runbook (`md_platform` / `md_runtime`)
 
 ## 1. Library vs. Runtime Separation
 
-- **Core Library (`cpp/include/`)**: Header-only C++20 (`md::hotpath`, `md::adapters`, `md::recovery`, `md::dist`, `md::archive`, `md::query`, `md::control`, `md::config`, `md::platform`). Contains zero `main()` entrypoints, zero OS-specific thread loops, and zero hot-path allocations.
-- **Thin Runtime Layer (`cpp/src/md_runtime_main.cpp`)**: Parses startup configuration, wires cold-path transports (`IS3Transport`, `IReplayClient`, `IThreadPinningPolicy`), deploys affinities and entitlements, exposes health/metrics snapshots, and executes `graceful_shutdown_drain()` on exit.
+- **Core Library (`cpp/include/`)**: Header-only C++20 (`md::hotpath`, `md::adapters`, `md::recovery`, `md::dist`, `md::archive`, `md::query`, `md::control`, `md::config`, `md::platform`, `md::ingest`). Contains zero `main()` entrypoints and zero hot-path heap allocations.
+- **Thin Runtime Layer (`cpp/src/md_runtime_main.cpp`)**: Parses CLI flags and key=value configuration, validates safety constraints (CPU pinning, NUMA alignment, contract version), wires UDP/recorded-feed ingestion, serves `/healthz`, `/readyz`, `/metrics` on a cold-path thread, and executes `graceful_shutdown_drain()` on `SIGTERM`/`SIGINT`.
+
+---
 
 ## 2. Build Instructions
 
 ```bash
-# Runtime binary
+mkdir -p build
 c++ -std=c++20 -O3 -Wall -Wextra -Werror -Icpp/include \
     cpp/src/md_runtime_main.cpp -o build/md_runtime
 
-# Run with default config and Prometheus metrics output
-./build/md_runtime --metrics
-
-# Run with external key=value deployment config
-./build/md_runtime --config /etc/md_platform/venue_equities.conf
+# Verify version & contract metadata
+./build/md_runtime --version
 ```
 
-## 3. Production Linux Core Pinning & NUMA Launch
+Expected output:
+```text
+md_runtime 1.0.0 (contract v1.0, wire v1)
+```
+
+---
+
+## 3. Startup Command Examples
+
+### 3.1 Minimal (Default Built-in Config, Standby Feed, HTTP on `127.0.0.1:9100`)
+
+```bash
+./build/md_runtime
+```
+
+For a non-blocking one-shot verification with Prometheus snapshot printed to stdout:
+```bash
+./build/md_runtime --oneshot --metrics
+```
+
+### 3.2 With External Configuration File
+
+```bash
+./build/md_runtime --config cpp/config/venue_equities.conf
+```
+
+### 3.3 With Live UDP Feed & Explicit CPU Pinning
+
+```bash
+./build/md_runtime \
+  --config cpp/config/venue_equities.conf \
+  --cpu-affinity 0,1,2 \
+  --feed-bind 127.0.0.1 \
+  --feed-port 15000 \
+  --feed-rcvbuf 4194304 \
+  --log-level info
+```
+
+> [!NOTE]
+> Use `--allow-overlapping-cores` only in constrained dev/test environments where fewer physical cores exist than `shared_partitions + fast_lane_partitions`. Production deployments must keep isolated, non-overlapping cores.
+
+### 3.4 With Recorded-Feed Replay
+
+The `--replay-file <path>` flag ingests a binary capture formatted as `[4-byte big-endian length][MoldUDP64 datagram]...`:
+
+```bash
+./build/md_runtime \
+  --config cpp/config/venue_equities.conf \
+  --replay-file /tmp/sample_moldudp64.bin \
+  --oneshot \
+  --metrics
+```
+
+---
+
+## 4. Verifying Health & Metrics After Start
+
+Once `md_runtime` logs:
+```text
+[INFO] http_endpoints=http://127.0.0.1:9100 (/healthz, /readyz, /metrics)
+```
+
+Run the following `curl` checks:
+
+### 4.1 Liveness (`/healthz`)
+
+```bash
+curl -fsS http://127.0.0.1:9100/healthz
+```
+
+Expected output (HTTP `200 OK`):
+```json
+{"status":"ok","lifecycle":"ready","live":true,"ready":true,"degraded":false,"fast_lane_overloads":0,"edge_backpressure_drops":0,"archive_upload_failures":0,"max_dist_ring_fill":0.0000,"max_archive_ring_fill":0.0000}
+```
+
+### 4.2 Readiness (`/readyz`)
+
+```bash
+curl -fsS http://127.0.0.1:9100/readyz
+```
+
+Expected output (HTTP `200 OK` when `lifecycle == ready`, feed is connected, ring fill `< 0.95`, and `unrecovered_gaps == 0`):
+```json
+{"status":"ok","lifecycle":"ready","live":true,"ready":true,"degraded":false,"fast_lane_overloads":0,"edge_backpressure_drops":0,"archive_upload_failures":0,"max_dist_ring_fill":0.0000,"max_archive_ring_fill":0.0000}
+```
+
+Returns HTTP `503 Service Unavailable` with `"ready":false` during `initializing`, `draining`, `stopped`, ring saturation (`>= 0.95`), disconnected UDP feed, or active unrecovered sequence gaps.
+
+### 4.3 Prometheus Metrics (`/metrics`)
+
+```bash
+curl -fsS http://127.0.0.1:9100/metrics | head -n 25
+```
+
+Expected output (HTTP `200 OK`, `text/plain; version=0.0.4`):
+```prometheus
+# TYPE md_platform_health_live gauge
+md_platform_health_live{venue_id="1"} 1.000000
+# TYPE md_platform_health_ready gauge
+md_platform_health_ready{venue_id="1"} 1.000000
+# TYPE md_platform_health_degraded gauge
+md_platform_health_degraded{venue_id="1"} 0.000000
+# TYPE md_platform_lifecycle_state gauge
+md_platform_lifecycle_state{venue_id="1"} 1.000000
+# TYPE md_platform_max_dist_ring_fill_ratio gauge
+md_platform_max_dist_ring_fill_ratio{venue_id="1"} 0.000000
+# TYPE md_platform_max_archive_ring_fill_ratio gauge
+md_platform_max_archive_ring_fill_ratio{venue_id="1"} 0.000000
+# TYPE md_platform_sequence_gaps_total counter
+md_platform_sequence_gaps_total{venue_id="1"} 0
+```
+
+---
+
+## 5. Interpreting Key Prometheus Metrics & Alert Thresholds
+
+| Metric | Meaning | Recommended Alert Threshold | Rationale |
+| :--- | :--- | :--- | :--- |
+| `md_platform_health_live` | `1` while process is alive and not `Stopped` | `== 0` for `> 10s` (Critical) | Indicates process is stopped or terminating. |
+| `md_platform_health_ready` | `1` when `Ready`, feed connected, rings `< 0.95`, gaps `== 0` | `== 0` for `> 10s` (Critical) | Load balancer / consumer must route traffic away. |
+| `md_platform_feed_connected` | `1` when UDP feed socket is bound or in standby | `== 0` for `> 5s` (Critical) | Feed socket failed or disconnected. |
+| `md_platform_unrecovered_gaps` | Active unrecovered sequence gap count | `> 0` for `> 15s` (Critical) | Gap did not reconcile via replay within SLA; downstream book is stale. |
+| `md_platform_sequence_gaps_total` | Cumulative detected sequence gaps | `increase(...[1m]) > 0` (Warn), `>= 5` in `5m` (Crit) | Indicates packet loss on NIC, switch, or OS receive buffer. |
+| `md_platform_ingest_parse_errors_total` | Malformed MoldUDP64 / ITCH datagrams rejected | `increase(...[1m]) > 0` (Warn) | Upstream framing corruption, wrong venue port, or protocol mismatch. |
+| `md_platform_ingest_os_drops_total` | Kernel UDP socket drops (`SO_RXQ_OVFL` on Linux; `0` on macOS) | `increase(...[1m]) > 0` (Critical) | OS socket buffer overflowing; increase `feed_rcvbuf_bytes` / `rmem_max`. |
+| `md_platform_max_dist_ring_fill_ratio` | Highest distribution ring fill (`0.0–1.0`) | `>= 0.80` (Warn), `>= 0.95` (Crit) | Edge consumers are lagging; at `0.95` `/readyz` flips to `503`. |
+| `md_platform_max_archive_ring_fill_ratio` | Highest archival ring fill (`0.0–1.0`) | `>= 0.85` (Warn), `>= 0.95` (Crit) | S3 sink cannot keep up with ingress rate. |
+| `md_platform_edge_backpressure_drops_total` | Messages dropped at slow edge M2M consumer | `increase(...[1m]) > 0` (Critical) | Downstream subscriber is dropping real-time ticks. |
+| `md_platform_fast_lane_overloads_total` | Hot-symbol fast-lane spillovers (`>= 0.90` fill) | `increase(...[1m]) >= 10` (Crit) | Single symbol burst saturating fast lane; raise `hot_symbol_threshold` or add fast-lane partitions. |
+| `md_platform_archive_upload_failures_total` | Failed S3 segment uploads after retries | `increase(...[5m]) >= 10` (Crit) | Check S3 endpoint/IAM/network; archival durability at risk. |
+
+---
+
+## 6. Production Linux Core Pinning & NUMA Launch
 
 For deterministic sub-microsecond hot-path latency on Linux:
 1. Isolate hot-path cores in kernel boot args: `isolcpus=2-9 nohz_full=2-9 rcu_nocbs=2-9`.
@@ -27,97 +159,75 @@ For deterministic sub-microsecond hot-path latency on Linux:
    ```bash
    numactl --cpunodebind=0 --membind=0 ./build/md_runtime --config /etc/md_platform/venue.conf
    ```
-3. Implement `md::platform::IThreadPinningPolicy` using `pthread_setaffinity_np` so `deploy_startup_config()` pins `TickerPlantShared` and `TickerPlantFastLane` threads to consecutive isolated cores starting at `base_core`.
-
-## 4. Health & Metrics Endpoints
-
-- **Liveness (`/healthz`)**: Poll `platform.health_status()` on the control-plane thread and format with `md::control::format_health_json(health, false, buf)`. Returns HTTP `200` while `lifecycle != Stopped`, HTTP `503` when `Stopped`.
-- **Readiness (`/readyz`)**: Format with `md::control::format_health_json(health, true, buf)`. Returns HTTP `200` only when `lifecycle == Ready` and `max(dist_ring_fill, archive_ring_fill) < 0.95`; returns HTTP `503` during `Initializing`, `Draining`, `Stopped`, or ring saturation.
-- **Prometheus (`/metrics`)**: Call `md::control::TelemetryExporter::export_snapshot(platform, prom_exporter)` on the control-plane HTTP scrape handler—never on real-time writer threads. Instantiate `PrometheusTextExporter<8192>(venue_id, /*emit_type_headers=*/true)` for labeled `venue_id="..."` exposition.
-
-### Recommended Scrape Intervals & Alert Thresholds
-
-| Signal / Endpoint | Recommended Interval | Warning Threshold | Critical / Page Threshold |
-| :--- | :--- | :--- | :--- |
-| `/healthz` (Liveness) | `5s` (`timeout: 1s`, `failureThreshold: 3`) | — | HTTP `503` or connection failure |
-| `/readyz` (Readiness) | `2s` (`timeout: 1s`, `failureThreshold: 2`) | HTTP `503` for `> 4s` | HTTP `503` for `> 10s` |
-| `/metrics` (Prometheus) | `5s` scrape interval | — | Scrape failure `> 15s` |
-| `md_platform_max_dist_ring_fill_ratio` | `5s` | `>= 0.80` | `>= 0.95` |
-| `md_platform_max_archive_ring_fill_ratio` | `5s` | `>= 0.85` | `>= 0.95` |
-| `md_platform_edge_backpressure_drops_total` | `5s` | — | `increase(...[1m]) > 0` |
-| `md_platform_fast_lane_overloads_total` | `5s` | `increase(...[1m]) > 0` | `increase(...[1m]) >= 10` |
-| `md_platform_sequence_gaps_total` | `5s` | `increase(...[1m]) > 0` | `increase(...[5m]) >= 5` |
-| `md_platform_archive_upload_failures_total` | `5s` | `increase(...[5m]) > 0` | `increase(...[5m]) >= 10` |
+3. Configure `partition.<id>.cpu` and `partition.<id>.numa_node` (or `base_core` and `numa_node`) in the `.conf` file. `validate_runtime_safety()` enforces core bounds and NUMA alignment before any real-time thread starts.
 
 ---
 
-## 5. Failure Modes & Incident Response
+## 7. Failure Modes, Diagnosis & Corrective Action
 
-| Failure Mode | Observable Signals | Immediate Impact | Recommended Response |
-| :--- | :--- | :--- | :--- |
-| **Sequence Gap / A-B Drop** | `sequence_gaps_total` increments; `GapNotice` + `kFlagStale` on M2M stream | Affected instrument marked stale until reconciled | Verify `IReplayClient` TCP replay connectivity; confirm `on_recovery_reconciled()` clears stale flag; check NIC ring drops (`ethtool -S`). |
-| **Distribution Ring Saturation** | `max_dist_ring_fill_ratio >= 0.95`, `/readyz` returns `503`, `edge_backpressure_drops_total > 0` | Edge M2M ring drops; LVC & `partition_seq` remain intact | Inspect slow M2M/SHM consumer; increase `poll_distribution()` cadence or consumer core allocation; `/readyz` auto-recovers when fill drops `< 0.95`. |
-| **Fast-Lane Overload** | `fast_lane_overloads_total` increments, `hot_symbol_migrations_total` increases | Hot symbol spills over to least-loaded fast-lane (`>= 0.90` fill) | Confirm `NumFastLanePartitions >= 2`; raise `hot_symbol_threshold` via `ControlPlane` or scale fast-lane partitions on next rollout. |
-| **Archival S3 Failures** | `archive_upload_failures_total` increments, `health_degraded == 1` | Hot path & M2M unaffected; `graceful_shutdown_drain()` stays `Draining` | Check S3 endpoint/IAM/network; `BackgroundUploadAgent` retries with exponential backoff; do not `SIGKILL` while `Draining` if segments must flush. |
-| **Graceful Drain Stall** | `lifecycle == Draining` (`2`) persists, `/readyz` `503` | Ingress halted; waiting on `archive_ring` or `dist_ring` | Drain M2M consumers and resolve S3 sink connectivity; `lifecycle` transitions to `Stopped` (`3`) once all rings and archival segments flush. |
-
----
-
-## 6. Safe Configuration Rollout
-
-1. **Pre-Flight Validation (Zero-Downtime Check)**:
-   - Every config change is validated by `PlatformConfig::validate()` and `deploy_startup_config()` **before** any real-time threads or `MarketDataPlatform` instances start (invalid affinity, dangerous rate limits `< sizeof(CanonicalEnvelope)`, or partition mismatches fail fast with `exit(1)`).
-2. **Live Control-Plane Mutations (No Restart Required)**:
-   - `hot_symbol_threshold`: Update dynamically via `platform.control().set_hot_symbol_threshold(n)`.
-   - Entitlement rules: Upsert wait-free via `platform.control().update_entitlement(platform.entitlements(), rule)`.
-3. **Topology, Affinity, or Rate-Limit Changes (Rolling Restart)**:
-   - Standby instance: boot with new `.conf`, verify `/healthz` (`200`) and `/readyz` (`200`).
-   - Primary instance: call `graceful_shutdown_drain()` (shifts `/readyz` to `503`, halts ingress, flushes distribution/conflation/S3 segments, transitions to `Stopped`).
-   - Swap traffic / DNS / multicast consumer onto the new primary only after `/readyz` is `200`.
+| Symptom | Diagnosis Steps | Corrective Action |
+| :--- | :--- | :--- |
+| **Socket bind failure** (`Failed to bind UDP feed socket`) | Check `stderr` for `errno` (`EADDRINUSE`, `EACCES`, `EADDRNOTAVAIL`). Run `lsof -iUDP:<port>` or `ss -ulnp \| grep <port>`. | Stop conflicting process or change `feed_port`/`feed_bind_ip`; for ports `< 1024`, grant `CAP_NET_BIND_SERVICE` or use `>= 1024`. |
+| **No packets received** (`ingest_packets_received_total == 0`) | Verify `udp_feed=` in startup banner. Confirm multicast group (`--feed-mcast`) and routing (`ip maddr show` / `netstat -gn`). Test loopback with `nc -u`. | Correct `feed_bind_ip`, `feed_port`, or `feed_multicast_group`; verify firewall/IGMP join on NIC. |
+| **Persistent gap / replay failure** (`unrecovered_gaps > 0`, `/readyz` `503`) | Check `stderr` for `[WARN] Replay requested` and `sequence_gaps_total` vs `ingest_os_drops_total`. Check NIC drops (`ethtool -S <iface>`). | Increase `feed_rcvbuf_bytes` (and OS `net.core.rmem_max`), verify replay TCP endpoint reachability, or fail over to Line B / standby. |
+| **Pinning failure** (`exit 3`, `NonexistentCpuCore` or `OverlappingCpuAffinity`) | Inspect `host_cores=` in error/startup log; check `nproc` / `sysctl -n hw.ncpu`. | Set `base_core` / `partition.<id>.cpu` within `[0, host_cores - 1]` with distinct cores (or `--allow-overlapping-cores` in dev only). |
+| **Config validation failure** (`exit 2` or `exit 3`, `UnknownConfigKey` / `DuplicateConfigKey`) | Read `[ERROR] Configuration parse failed` or `Startup safety validation failed` message for exact key/line. | Fix typo, remove duplicate non-`entitlement` key, or fix out-of-range rate limit / partition count (`2S+1F` in default binary). |
+| **Contract mismatch** (`exit 3`, `ContractVersionMismatch`) | Compare `contract_version` in `.conf` against `./build/md_runtime --version`. | Update config `contract_version = 1.0` after verifying downstream consumers match contract `v1.0`, or deploy matching binary. |
+| **Metrics port in use** (`Failed to bind HTTP metrics/health server`) | Check `lsof -iTCP:9100` or `ss -tlnp \| grep 9100`. | Stop stale `md_runtime` instance or pass `--metrics-port <free_port>`. |
+| **Distribution ring saturation** (`/readyz` `503`, `max_dist_ring_fill_ratio >= 0.95`) | Check slow M2M/SHM consumer and `edge_backpressure_drops_total`. | Speed up consumer `poll_distribution()` loop or isolate consumer CPU; `/readyz` auto-recovers once fill `< 0.95`. |
 
 ---
 
-## 7. Interpreting the Regression Suite
+## 8. Clean Restart & Rollback Procedure
 
-Run the full suite on every change:
+1. **Send `SIGTERM`** to the running process:
+   ```bash
+   kill -TERM <pid>
+   ```
+   - `md_runtime` immediately logs `Shutdown signal (15) received; starting graceful_shutdown_drain...`
+   - Calls `platform->graceful_shutdown_drain(force_exit_timeout_ms)` which transitions `lifecycle` to `Draining` (`/readyz` returns `503`), halts ingress, drains distribution/archive rings, and logs:
+     `Graceful shutdown complete: rings_empty=true archival_flushed=true ...`
+   - Sending a **second** `SIGTERM`/`SIGINT` forces immediate exit (`_Exit(128 + sig)`).
+2. **State Lost vs. State Recovered on Restart**:
+   - **Lost (ephemeral in-memory)**: Current LVC top-of-book snapshot, per-partition ring buffers (already drained on clean shutdown), and hot-symbol classification counters (warm up again from live traffic).
+   - **Preserved / Recovered**: Historical segments flushed to S3/object sink (`archival_flushed=true`), static config & entitlements in `.conf`, and sequence continuity via gap detection + replay on the next feed session.
+3. **Start the new/rolled-back binary**:
+   ```bash
+   ./build/md_runtime --config cpp/config/venue_equities.conf
+   ```
+   Verify `/healthz` and `/readyz` return HTTP `200` before routing downstream consumers.
+
+---
+
+## 9. First 15 Minutes in Production (Checklist)
+
+1. Verify package checksums against `MANIFEST` (`shasum -a 256 -c MANIFEST` or `sha256sum -c MANIFEST`) and confirm `./bin/md_runtime --version` prints `md_runtime 1.0.0 (contract v1.0, wire v1)`.
+2. Run a dry-run config check (`./bin/md_runtime --config <conf> --oneshot --metrics`) and confirm exit code `0`.
+3. Start `md_runtime` with the production config (under `numactl` on Linux) and inspect the startup banner for `version`, `contract`, `partitions`, `pinning`, `http_endpoints`, and `udp_feed` (`rcvbuf_effective`).
+4. Confirm `curl -fsS http://127.0.0.1:9100/healthz` returns HTTP `200` with `"live":true`.
+5. Confirm `curl -fsS http://127.0.0.1:9100/readyz` returns HTTP `200` with `"ready":true`.
+6. Confirm Prometheus is scraping `http://127.0.0.1:9100/metrics` and `md_platform_ingest_packets_received_total` is incrementing (when feed is active).
+7. Watch `md_platform_sequence_gaps_total`, `md_platform_unrecovered_gaps`, `md_platform_ingest_parse_errors_total`, and `md_platform_ingest_os_drops_total` for the first 5 minutes; all error/drop gauges should remain `0`.
+8. Confirm `md_platform_max_dist_ring_fill_ratio` and `md_platform_max_archive_ring_fill_ratio` remain `< 0.50` under steady-state market load.
+9. Confirm `md_platform_archive_upload_failures_total == 0` and S3 segments are landing in the configured prefix.
+10. Document the active PID, config hash, and baseline scrape URL in the shift handoff log.
+
+---
+
+## 10. Regression Suite & Capacity Planning
+
 ```bash
 python3 cpp/tests/run_regression_suite.py
 ```
-- **Correctness Gate**: All `cpp/tests/test_*.cpp` suites and `md_runtime_main.cpp` must compile cleanly under `-std=c++20 -O3 -Wall -Wextra -Werror` and exit `0`.
-- **Performance Gate**: Compares `ns/msg` against [regression_baselines.json](file:///Volumes/Niel/Market%20Data%20Collection%20Engine./cpp/tests/regression_baselines.json) (`default_max_regression_pct: 35.0%`):
-  - `OK`: Measured `ns/msg` is within `+35.0%` of reference (negative delta = faster).
-  - `REGRESS`: Latency exceeded reference by `> 35.0%`. On a noisy shared/laptop host, re-run once on an idle machine (or pinned cores on Linux) to rule out OS scheduling jitter; if persistent, profile hot-path changes before merging.
-- **Updating Baselines**: Only run `--update-baselines` when deploying to new reference hardware or after an intentional, verified optimization.
+- **Correctness Gate**: All 18 `cpp/tests/test_*.cpp` suites and `md_runtime_main.cpp` must compile under `-std=c++20 -O3 -Wall -Wextra -Werror` and exit `0`.
+- **Performance Gate**: Compares `ns/msg` against [regression_baselines.json](file:///Volumes/Niel/Market%20Data%20Collection%20Engine./cpp/tests/regression_baselines.json) (`default_max_regression_pct: 35.0%`).
 
 ---
 
-## 8. Capacity Planning & Sizing Guidance
-
-Based on measured C++20 `-O3` baselines (single-producer synthetic benchmarks on Apple Silicon arm64):
-
-| Topology | Measured Throughput | Per-Message Cost | Typical Sizing Role |
-| :--- | :--- | :--- | :--- |
-| `2S+1F` (`0%` skew) | `~9.5M – 15.1M msgs/sec` | `~66 – 106 ns/msg` | Small/medium venue feed, dev/staging, or low-skew equities |
-| `4S+2F` (`25%` skew) | `~16.5M – 18.5M msgs/sec` | `~54 – 61 ns/msg` | Production mid-cap equities / options feed with moderate hot symbols |
-| `8S+4F` (`50%` skew) | `~23.7M – 26.7M msgs/sec` | `~37 – 42 ns/msg` | High-volume OPRA / futures / high-skew top-of-book venues |
-
-- **CPU Core Budget**: Reserve `NumSharedPartitions + NumFastLanePartitions` isolated cores (`isolcpus`), plus `1` core for `FeedHandler`/UDP capture and `1`–`2` non-isolated cores for `BackgroundUploadAgent` + `ControlPlane` `/metrics` scraping.
-- **Ring Buffer Sizing (`RingCap`)**: Each `CanonicalEnvelope` is `128` bytes (`2` cache lines). A `RingCap` of `65536` per partition consumes `8 MiB` per ring (`16 MiB` total for `dist_ring` + `archive_ring`), absorbing `~6.5 ms` of burst at `10M msgs/sec` per partition.
-- **S3 Archival Bandwidth**: Size `archive_max_bytes_per_sec >= peak_msgs_per_sec * 128` bytes/sec (or post-compression segment size) so `archive_ring` drains faster than sustained market-open bursts.
-
----
-
-## 9. Release Packaging & Artifacts
-
-Produce a reproducible release tarball matching `kLibraryVersion` (`1.0.0`) and `kContractVersion` (`1.0`):
+## 11. Release Packaging
 
 ```bash
-python3 cpp/tests/run_regression_suite.py
 python3 cpp/scripts/package_release.py --out-dir build/release
 ```
 
-Generated artifact layout (`md_platform-<lib>-contract-v<contract>.tar.gz`):
-- `include/` — Header-only C++20 core & extension headers (`cpp/include/*.hpp`).
-- `bin/md_runtime` — Compiled `-std=c++20 -O3` runtime binary (verified via `--version`).
-- `docs/` — Architecture invariants, frozen interface contracts, and operational runbook.
-- `MANIFEST.json` — Library/contract/wire versions, compiler flags, and per-file SHA-256 checksums.
+Generates `build/release/md_platform-1.0.0-contract-v1.0.tar.gz` containing `include/`, `bin/md_runtime`, `config/`, `docs/`, `INSTALL.md`, `MANIFEST`, and `MANIFEST.json`.
