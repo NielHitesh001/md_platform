@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 import polars as pl
+import pytest
 
 from marketdata.store import (
     MarketDataStore,
@@ -152,6 +153,36 @@ def test_adjust_prices_known_split() -> None:
     assert adjusted["adj_close"].to_list() == [125.0, 129.0, 132.0]
     assert adjusted["adj_open"].to_list() == [125.0, 127.0, 130.0]
     assert adjusted["adj_volume"].to_list() == [40_000_000.0, 40_000_000.0, 42_000_000.0]
+
+
+def test_adjust_prices_compounds_splits_and_ignores_dividends() -> None:
+    prices = pl.DataFrame(
+        {
+            "security_id": ["A", "A", "A", "B"],
+            "date": [date(2019, 1, 1), date(2020, 1, 1), date(2021, 1, 1), date(2019, 1, 1)],
+            "open": [100.0, 100.0, 100.0, 50.0],
+            "high": [101.0, 101.0, 101.0, 51.0],
+            "low": [99.0, 99.0, 99.0, 49.0],
+            "close": [100.0, 100.0, 100.0, 50.0],
+            "volume": [10.0, 10.0, 10.0, 20.0],
+        }
+    )
+    actions = pl.DataFrame(
+        {
+            "security_id": ["A", "A", "A"],
+            "action_type": ["split", "split", "dividend"],
+            "ex_date": [date(2020, 1, 1), date(2021, 1, 1), date(2020, 6, 1)],
+            "value": [2.0, 3.0, 1.5],
+        }
+    )
+    adjusted = adjust_prices(prices, actions)
+    assert adjusted["adj_close"].to_list() == [
+        pytest.approx(100 / 6),
+        pytest.approx(100 / 3),
+        100.0,
+        50.0,
+    ]
+    assert adjusted["adj_volume"].to_list() == [60.0, 30.0, 10.0, 20.0]
 
 
 def test_upsert_is_idempotent(tmp_path: Path) -> None:

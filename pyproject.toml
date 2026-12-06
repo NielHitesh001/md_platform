@@ -1,6 +1,6 @@
 [project]
 name = "marketdata"
-version = "0.1.0"
+version = "1.0.0"
 description = "Local point-in-time-safe market data store for research and backtesting"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

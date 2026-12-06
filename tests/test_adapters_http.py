@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from marketdata.adapters import FredAdapter, TiingoAdapter
+from marketdata.adapters.http import get_with_retry
 from marketdata.config import MarketDataConfig
 
 
@@ -131,3 +132,98 @@ def test_fred_requires_api_key(monkeypatch) -> None:
     adapter = FredAdapter(MarketDataConfig())
     with pytest.raises(ValueError, match="FRED_API_KEY"):
         adapter.fetch(["CPIAUCSL"])
+
+
+def test_fred_release_schedule_uses_1330_utc_boundary(monkeypatch) -> None:
+    monkeypatch.setenv("FRED_API_KEY", "secret-fred-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/series/release"):
+            return httpx.Response(200, json={"releases": [{"id": 10}]})
+        if request.url.path.endswith("/release/dates"):
+            return httpx.Response(200, json={"release_dates": [{"date": "2024-02-13"}]})
+        return httpx.Response(
+            200,
+            json={"observations": [{"date": "2024-02-01", "value": "1.0"}]},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = FredAdapter(MarketDataConfig(), client=client).fetch(["SERIES"])
+    released_at = result.data["released_at"][0]
+    assert released_at.isoformat() == "2024-02-13T13:30:00+00:00"
+
+
+def test_fred_fallback_uses_realtime_start_end_of_day(monkeypatch) -> None:
+    monkeypatch.setenv("FRED_API_KEY", "secret-fred-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/series/release"):
+            return httpx.Response(200, json={"releases": []})
+        return httpx.Response(
+            200,
+            json={
+                "observations": [
+                    {"date": "2024-02-01", "value": "1.0", "realtime_start": "2024-02-14"}
+                ]
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = FredAdapter(MarketDataConfig(), client=client).fetch(["SERIES"])
+    assert result.data["released_at"][0].isoformat() == "2024-02-14T23:59:59+00:00"
+
+
+def test_fred_fallback_uses_observation_date_end_of_day(monkeypatch) -> None:
+    monkeypatch.setenv("FRED_API_KEY", "secret-fred-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/series/release"):
+            return httpx.Response(200, json={"releases": []})
+        return httpx.Response(
+            200, json={"observations": [{"date": "2024-02-01", "value": "1.0"}]}
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = FredAdapter(MarketDataConfig(), client=client).fetch(["SERIES"])
+    assert result.data["released_at"][0].isoformat() == "2024-02-01T23:59:59+00:00"
+
+
+def test_http_errors_do_not_expose_query_secrets(monkeypatch) -> None:
+    monkeypatch.setenv("FRED_API_KEY", "secret-fred-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/series/release"):
+            return httpx.Response(403, json={"error": "denied"})
+        raise AssertionError(f"Unexpected URL path: {request.url.path}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(RuntimeError) as exc_info:
+        FredAdapter(MarketDataConfig(), client=client).fetch(["SERIES"])
+    assert "secret-fred-key" not in str(exc_info.value)
+    assert "api_key" not in str(exc_info.value)
+
+
+def test_http_retries_transient_server_failure_and_transport_error() -> None:
+    attempts = 0
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503)
+        if attempts == 2:
+            raise httpx.ConnectError("temporary connection failure", request=request)
+        return httpx.Response(200, json={"ok": True})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    response = get_with_retry(
+        client,
+        "https://example.test/data",
+        max_retries=3,
+        backoff_base_seconds=0.25,
+        sleep_fn=delays.append,
+    )
+    assert response.status_code == 200
+    assert attempts == 3
+    assert delays == [0.25, 0.5]
