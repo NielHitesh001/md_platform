@@ -16,7 +16,7 @@
 ## Decision 3: Fail-Fast CPU/NUMA Assignment Validation
 
 - **Choice**: Validate CPU bounds (`[0, host_cores - 1]`), core uniqueness across latency-critical partitions (unless `allow_overlapping_cores = true` or `--allow-overlapping-cores`), NUMA node alignment (`nic_numa` vs `effective_partition_numa`), and `contract_version == 1.0` in `validate_runtime_safety()` **before** creating `MarketDataPlatform` or starting threads.
-- **Rationale**: Invalid core assignments or contract mismatches fail with a specific non-zero exit code (`3`). There are no per-partition worker threads. Linux applies a requested partition-0 CPU to the single runtime thread; macOS remains validation-only. On platforms without sysfs NIC NUMA detection (e.g., macOS), `nic_numa == -1` emits a warning when `numa_node >= 0` is configured.
+- **Rationale**: Invalid core assignments or contract mismatches fail with a specific non-zero exit code (`3`). There are no per-partition worker threads. On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured. On platforms without sysfs NIC NUMA detection (e.g., macOS), `nic_numa == -1` emits a warning when `numa_node >= 0` is configured.
 
 ## Decision 4: Two-Stage Signal-Driven Graceful Shutdown
 

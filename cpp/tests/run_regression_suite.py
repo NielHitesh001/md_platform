@@ -123,7 +123,20 @@ def main() -> int:
         tmp_path = Path(tmpdir)
         for idx, test_src in enumerate(test_files, start=1):
             out_bin = tmp_path / test_src.stem
-            out = compile_and_run(args.cxx, flags, include_dir, test_src, out_bin, run_binary=True)
+            test_flags = list(flags)
+            if test_src.name == "test_hotpath_allocations.cpp" and sys.platform == "linux":
+                test_flags.extend(
+                    [
+                        "-DMD_ALLOCATOR_WRAPPED",
+                        "-Wl,--wrap=malloc",
+                        "-Wl,--wrap=calloc",
+                        "-Wl,--wrap=realloc",
+                        "-Wl,--wrap=free",
+                    ]
+                )
+            out = compile_and_run(
+                args.cxx, test_flags, include_dir, test_src, out_bin, run_binary=True
+            )
             all_outputs.append(out)
             print(f"[PASS {idx:02d}/{len(test_files):02d}] {test_src.name}")
 

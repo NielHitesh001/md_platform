@@ -138,7 +138,18 @@ def main() -> int:
         out_dir = Path(tmp)
         for source in [*tests, runtime]:
             binary = out_dir / source.stem
-            compile_cmd = [args.cxx, *flags, f"-I{include}", str(source), "-o", str(binary)]
+            compile_flags = list(flags)
+            if source.name == "test_hotpath_allocations.cpp" and sys.platform == "linux":
+                compile_flags.extend(
+                    [
+                        "-DMD_ALLOCATOR_WRAPPED",
+                        "-Wl,--wrap=malloc",
+                        "-Wl,--wrap=calloc",
+                        "-Wl,--wrap=realloc",
+                        "-Wl,--wrap=free",
+                    ]
+                )
+            compile_cmd = [args.cxx, *compile_flags, f"-I{include}", str(source), "-o", str(binary)]
             subprocess.run(compile_cmd, check=True)
             if source == runtime:
                 continue

@@ -34,7 +34,7 @@ This document freezes the core binary, memory, and extension-point contracts for
 | **Cloud Archival** | `md::archive::IObjectSink` / `IS3Transport` | [archive_agent.hpp](../include/archive_agent.hpp), [s3_object_sink.hpp](../include/s3_object_sink.hpp) | Cold-path interface under token-bucket limits; runtime transport currently rejects uploads. |
 | **Deep History** | `md::query::IArchiveHistoryReader` | [query_path.hpp](../include/query_path.hpp) | Off-hot-path reader; writes into caller-provided `CanonicalEnvelope*` buffer. |
 | **Distribution** | `md::dist::IDistributionTransport` / `IWireSender` | [distribution_transport.hpp](../include/distribution_transport.hpp) | `noexcept`, fixed-size publish interface; allocation behavior is unmeasured. |
-| **CPU / NUMA** | `md::platform::IThreadPinningPolicy` | [numa_topology.hpp](../include/numa_topology.hpp) | The runtime validates assignments; on Linux it applies the requested CPU for partition 0 to the single runtime thread. macOS remains validation-only. There are no per-partition worker threads. |
+| **CPU / NUMA** | `md::platform::IThreadPinningPolicy` | [numa_topology.hpp](../include/numa_topology.hpp) | On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured. There are no per-partition worker threads. |
 | **Control & Config** | `md::control::ControlPlane` / `md::config::PlatformConfig` | [control_plane.hpp](../include/control_plane.hpp), [platform_config.hpp](../include/platform_config.hpp) | Startup config uses fixed-size storage; runtime mutations are intended to go through `ControlPlane`. |
 
 ---

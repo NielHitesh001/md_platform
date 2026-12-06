@@ -8,9 +8,9 @@ Low-latency C++20 market data collection, normalization, recovery, and distribut
 
 ### Key Capabilities
 - **Multi-Venue Ingestion**: Header-only adapters for NASDAQ ITCH 5.0 (`itch_adapter.hpp`), CME MDP 3.0 (`mdp_adapter.hpp`), OPRA (`opra_adapter.hpp`), and LSE MITCH (`lse_mitch_adapter.hpp`), plus hardened MoldUDP64/UDP live & recorded-feed ingestion (`live_feed_ingest.hpp`).
-- **Deterministic Hot Path**: Lock-free SPSC rings, cache-line-aligned `CanonicalEnvelope` (128B), and hot-symbol fast-lane routing (`hot_symbol_isolation.hpp`). The runtime currently has no per-partition worker threads. The allocation counter observes zero allocations in warmed ring push/pop, envelope construction, and partition fan-out; zero allocation across all hot paths remains a design goal, not a verified guarantee.
+- **Deterministic Hot Path**: Lock-free SPSC rings, cache-line-aligned `CanonicalEnvelope` (128B), and hot-symbol fast-lane routing (`hot_symbol_isolation.hpp`). The runtime currently has no per-partition worker threads. In `test_hotpath_allocations.cpp`, the counter covers 1,000 steady-state iterations each of `SpscRingBuffer::try_push`, `SpscRingBuffer::try_pop`, `CanonicalEnvelope::set_payload<EquityL3Payload>`, and `TickerPlantPartition::process` on two routed partitions. It counts global C++ `operator new` calls on both platforms, plus calls to `malloc`, `calloc`, `realloc`, and `free` via GNU ld `--wrap` on Linux. On macOS, portable linker wrapping for those C allocator functions is unavailable here, so only the global C++ allocation operators are counted. Result: zero allocations observed in these paths under this counter; this says nothing about untested paths.
 - **Gap Detection & Recovery**: Sequence gap detection, `kFlagStale` marking, replay requests (`IReplayClient`), and reconciliation (`recovery_engine.hpp`).
-- **Runtime (`md_runtime`)**: Strict `key = value` configuration and CPU/NUMA assignment validation, embedded `/healthz`, `/readyz`, and Prometheus `/metrics` HTTP server (`runtime_http_server.hpp`), and `SIGTERM`/`SIGINT` drain. The current binary has no per-partition worker threads; affinity behavior is platform-specific and documented in the runbook.
+- **Runtime (`md_runtime`)**: Strict `key = value` configuration and CPU/NUMA assignment validation, embedded `/healthz`, `/readyz`, and Prometheus `/metrics` HTTP server (`runtime_http_server.hpp`), and `SIGTERM`/`SIGINT` drain. There are no per-partition worker threads. On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured.
 - **Distribution & Archival**: Shared-memory IPC transport (`shm_ipc_transport.hpp`), conflation (`conflation_engine.hpp`), entitlements (`entitlements_gateway.hpp`), and a rate-limited S3 sink interface (`s3_object_sink.hpp`). The bundled runtime's archival transport rejects uploads and its replay client only logs requests; external persistence and replay are not production-ready.
 
 ### Quick Start (Build, Test, Package)
@@ -25,12 +25,14 @@ c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/
 ./build/md_runtime --version
 ./build/md_runtime --oneshot --metrics
 
-# 3. Run all discovered C++20 regression programs and performance baseline checks
+# 3. Run the 21 C++20 regression programs and performance baseline checks
 python3 cpp/tests/run_regression_suite.py
 
 # 4. Build the reproducible release tarball (md_platform-1.0.0-contract-v1.0.tar.gz)
 python3 cpp/scripts/package_release.py --out-dir build/release
 ```
+
+If shutdown exceeds `force_exit_timeout_ms`, the process exits with code 6 and queued, unflushed data can be lost. The watchdog logs this risk immediately before exiting; it cannot report an exact record count because a blocked external sink does not expose its pending-data count.
 
 To run the service in the foreground, start it separately; it keeps running until you send `SIGINT` or `SIGTERM`:
 

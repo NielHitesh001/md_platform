@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <thread>
@@ -18,6 +19,10 @@ public:
         : watchdog_([this, timeout] {
               std::unique_lock lock(mutex_);
               if (!cv_.wait_for(lock, timeout, [this] { return finished_; })) {
+                  std::fputs(
+                      "[ERROR] shutdown deadline exceeded; queued/unflushed data may be lost\n",
+                      stderr);
+                  std::fflush(stderr);
                   std::_Exit(kShutdownTimeoutExitCode);
               }
           }) {}
