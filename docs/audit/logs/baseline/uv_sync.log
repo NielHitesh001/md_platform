@@ -1,8 +1,8 @@
-Using CPython 3.12.0 interpreter at: /Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12
+Using CPython 3.12.0 system interpreter (installation path omitted)
 Creating virtual environment at: .venv
 Resolved 32 packages in 4ms
-   Building marketdata @ file:///private/tmp/md_platform_audit/before
-      Built marketdata @ file:///private/tmp/md_platform_audit/before
+   Building marketdata @ file://.
+      Built marketdata @ file://.
 Prepared 1 package in 955ms
 Installed 31 packages in 53ms
  + annotated-types==0.8.0
@@ -16,7 +16,7 @@ Installed 31 packages in 53ms
  + idna==3.21
  + iniconfig==2.3.1
  + korean-lunar-calendar==0.4.0
- + marketdata==0.1.0 (from file:///private/tmp/md_platform_audit/before)
+ + marketdata==0.1.0 (from file://.)
  + numpy==2.5.5
  + packaging==26.4
  + pandas==3.1.2

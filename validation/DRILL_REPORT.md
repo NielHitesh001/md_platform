@@ -6,14 +6,14 @@ The following records the previous operator's reported results. The extracted ar
 
 - **Date (UTC)**: `2026-12-06T10:01:02Z` – `2026-12-06T10:01:03Z`
 - **Release Artifact**: `build/release/md_platform-1.0.0-contract-v1.0.tar.gz`
-- **Drill Directory**: `/tmp/md_drill_20261206T100102Z` (clean extraction outside build tree)
+- **Drill Directory**: `./md_drill_20261206T100102Z` (relative to the operator's working directory; clean extraction outside the build tree)
 - **Host Environment**: macOS (ARM64, 10 cores)
 
 ## Drill Steps & Observed Results
 
 | Step | Action / Command | Observed Output | Status |
 | :--- | :--- | :--- | :--- |
-| 1 | `tar -xzf .../md_platform-1.0.0-contract-v1.0.tar.gz -C /tmp/md_drill_20261206T100102Z` | `rc=0`, extracted `md_platform-1.0.0-contract-v1.0/` | PASS |
+| 1 | `tar -xzf .../md_platform-1.0.0-contract-v1.0.tar.gz -C ./md_drill_20261206T100102Z` | `rc=0`, extracted `md_platform-1.0.0-contract-v1.0/` | PASS |
 | 2 | `shasum -a 256 -c MANIFEST` | `rc=0`, all 35 staged files reported `OK` | PASS |
 | 3 | `./bin/md_runtime --version` | `md_runtime 1.0.0 (contract v1.0, wire v1)` | PASS |
 | 4 | `./bin/md_runtime --config config/venue_equities.conf --feed-bind 127.0.0.1 --feed-port 15100` | Started `pid=72256`, HTTP on `127.0.0.1:9100`, UDP on `127.0.0.1:15100` (`rcvbuf_effective=262144`) | PASS |

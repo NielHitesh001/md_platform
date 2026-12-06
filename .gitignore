@@ -1,4 +1,5 @@
 build/
+logs/
 .venv/
 data/
 *.duckdb

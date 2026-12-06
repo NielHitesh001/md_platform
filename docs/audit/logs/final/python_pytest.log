@@ -1,7 +1,7 @@
 ============================= test session starts ==============================
-platform darwin -- Python 3.12.0, pytest-9.2.0, pluggy-1.7.0 -- /Volumes/Niel/Market Data Collection Engine./.venv/bin/python3
+platform darwin -- Python 3.12.0, pytest-9.2.0, pluggy-1.7.0 -- ./.venv/bin/python3
 cachedir: .pytest_cache
-rootdir: /Volumes/Niel/Market Data Collection Engine.
+rootdir: .
 configfile: pyproject.toml
 testpaths: tests
 plugins: anyio-4.16.0
