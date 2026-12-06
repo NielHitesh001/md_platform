@@ -1,0 +1,26 @@
+{
+  "compiler_flags": ["-std=c++20", "-O3", "-Wall", "-Wextra", "-Werror"],
+  "default_max_regression_pct": 35.0,
+  "benchmarks": {
+    "2S+1F 0%-skew": {
+      "sent": 524969,
+      "throughput_msgs_per_sec": 9466277,
+      "ns_per_msg": 105.638
+    },
+    "4S+2F 25%-skew": {
+      "sent": 524969,
+      "throughput_msgs_per_sec": 16530269,
+      "ns_per_msg": 60.4951
+    },
+    "8S+4F 50%-skew": {
+      "sent": 524969,
+      "throughput_msgs_per_sec": 26654147,
+      "ns_per_msg": 37.5176
+    },
+    "Load/Soak": {
+      "sent": 1099782,
+      "throughput_msgs_per_sec": 11940789,
+      "ns_per_msg": 83.7466
+    }
+  }
+}

@@ -1,0 +1,176 @@
+"""Tests for the store layer: Parquet cache, as_of point-in-time queries, and split adjustments."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import polars as pl
+
+from marketdata.store import (
+    MarketDataStore,
+    adjust_prices,
+    cache_path_for,
+    read_parquet,
+    write_parquet,
+)
+
+
+def test_parquet_cache_roundtrip(tmp_path: Path) -> None:
+    df = pl.DataFrame(
+        {
+            "series_id": ["CPIAUCSL"],
+            "observation_date": [date(2024, 1, 1)],
+            "value": [308.4],
+            "released_at": [datetime(2024, 2, 13, 13, 30, tzinfo=UTC)],
+            "source": ["fred"],
+        }
+    )
+    path = cache_path_for(tmp_path, "fred", "macro_series", "CPIAUCSL")
+    write_parquet(df, path)
+    assert path.exists()
+
+    loaded = read_parquet(path)
+    assert loaded.equals(df)
+
+
+def test_as_of_excludes_future_fundamentals_and_handles_restatements(tmp_path: Path) -> None:
+    with MarketDataStore(tmp_path / "pit.duckdb") as store:
+        store.init_schema()
+        df = pl.DataFrame(
+            {
+                "security_id": ["SEC_AAPL", "SEC_AAPL", "SEC_AAPL"],
+                "period_end": [date(2023, 12, 31), date(2023, 12, 31), date(2024, 3, 31)],
+                "metric": ["revenue", "revenue", "revenue"],
+                "value": [100.0, 102.0, 110.0],
+                "filed_at": [
+                    datetime(2024, 2, 1, 21, 0, tzinfo=UTC),
+                    datetime(2024, 3, 15, 21, 0, tzinfo=UTC),  # restatement
+                    datetime(2024, 5, 2, 21, 0, tzinfo=UTC),  # future relative to Feb/Apr
+                ],
+                "source": ["sec", "sec", "sec"],
+            }
+        )
+        store.upsert_df("fundamentals", df, ["security_id", "period_end", "metric", "filed_at"])
+
+        # Before any filing
+        res0 = store.as_of("fundamentals", datetime(2024, 1, 15, 0, 0, tzinfo=UTC))
+        assert res0.is_empty()
+
+        # After initial filing, before restatement and before Q1 filing
+        res1 = store.as_of("fundamentals", datetime(2024, 2, 15, 0, 0, tzinfo=UTC))
+        assert res1.height == 1
+        assert res1["value"].to_list() == [100.0]
+
+        # After restatement, before Q1 filing
+        res2 = store.as_of("fundamentals", datetime(2024, 4, 1, 0, 0, tzinfo=UTC))
+        assert res2.height == 1
+        assert res2["value"].to_list() == [102.0]
+
+        # After Q1 filing
+        res3 = store.as_of("fundamentals", datetime(2024, 5, 3, 0, 0, tzinfo=UTC))
+        assert res3.height == 2
+        assert res3["value"].to_list() == [102.0, 110.0]
+
+
+def test_as_of_excludes_future_macro_and_handles_revisions(tmp_path: Path) -> None:
+    with MarketDataStore(tmp_path / "macro.duckdb") as store:
+        store.init_schema()
+        df = pl.DataFrame(
+            {
+                "series_id": ["GDP", "GDP", "GDP"],
+                "observation_date": [date(2024, 1, 1), date(2024, 1, 1), date(2024, 4, 1)],
+                "value": [28000.0, 28150.0, 28500.0],
+                "released_at": [
+                    datetime(2024, 4, 25, 12, 30, tzinfo=UTC),
+                    datetime(2024, 5, 30, 12, 30, tzinfo=UTC),  # revision
+                    datetime(2024, 7, 25, 12, 30, tzinfo=UTC),  # Q2 release
+                ],
+                "source": ["fred", "fred", "fred"],
+            }
+        )
+        store.upsert_df("macro_series", df, ["series_id", "observation_date", "released_at"])
+
+        r_early = store.as_of("macro_series", datetime(2024, 4, 25, 12, 29, tzinfo=UTC))
+        assert r_early.is_empty()
+
+        r_init = store.as_of("macro_series", datetime(2024, 5, 1, 0, 0, tzinfo=UTC))
+        assert r_init["value"].to_list() == [28000.0]
+
+        r_rev = store.as_of("macro_series", datetime(2024, 6, 1, 0, 0, tzinfo=UTC))
+        assert r_rev["value"].to_list() == [28150.0]
+
+
+def test_as_of_index_membership(tmp_path: Path) -> None:
+    with MarketDataStore(tmp_path / "idx.duckdb") as store:
+        store.init_schema()
+        df = pl.DataFrame(
+            {
+                "index_id": ["SP500", "SP500"],
+                "security_id": ["SEC_OLD", "SEC_NEW"],
+                "start_date": [date(2020, 1, 1), date(2024, 6, 1)],
+                "end_date": [date(2024, 5, 31), None],
+            }
+        )
+        store.upsert_df("index_membership", df, ["index_id", "security_id", "start_date"])
+
+        before = store.as_of(
+            "index_membership", datetime(2024, 3, 1, tzinfo=UTC), index_id="SP500"
+        )
+        assert before["security_id"].to_list() == ["SEC_OLD"]
+
+        after = store.as_of(
+            "index_membership", datetime(2024, 6, 15, tzinfo=UTC), index_id="SP500"
+        )
+        assert after["security_id"].to_list() == ["SEC_NEW"]
+
+
+def test_adjust_prices_known_split() -> None:
+    # 4-for-1 split on 2020-08-31
+    prices = pl.DataFrame(
+        {
+            "security_id": ["SEC_AAPL", "SEC_AAPL", "SEC_AAPL"],
+            "date": [date(2020, 8, 28), date(2020, 8, 31), date(2020, 9, 1)],
+            "open": [500.0, 127.0, 130.0],
+            "high": [508.0, 131.0, 134.0],
+            "low": [496.0, 126.0, 129.0],
+            "close": [500.0, 129.0, 132.0],
+            "volume": [10_000_000.0, 40_000_000.0, 42_000_000.0],
+        }
+    )
+    actions = pl.DataFrame(
+        {
+            "security_id": ["SEC_AAPL"],
+            "action_type": ["split"],
+            "ex_date": [date(2020, 8, 31)],
+            "value": [4.0],
+            "source": ["manual"],
+        }
+    )
+
+    adjusted = adjust_prices(prices, actions)
+    assert adjusted["adj_close"].to_list() == [125.0, 129.0, 132.0]
+    assert adjusted["adj_open"].to_list() == [125.0, 127.0, 130.0]
+    assert adjusted["adj_volume"].to_list() == [40_000_000.0, 40_000_000.0, 42_000_000.0]
+
+
+def test_upsert_is_idempotent(tmp_path: Path) -> None:
+    with MarketDataStore(tmp_path / "idem.duckdb") as store:
+        store.init_schema()
+        df = pl.DataFrame(
+            {
+                "security_id": ["SEC_1"],
+                "ticker": ["AAPL"],
+                "exchange": ["XNAS"],
+                "currency": ["USD"],
+                "figi_or_isin": ["BBG000B9XRY4"],
+                "valid_from": [date(1980, 12, 12)],
+                "valid_to": [None],
+            },
+            schema_overrides={"valid_to": pl.Date},
+        )
+        store.upsert_df("securities", df, ["security_id"])
+        store.upsert_df("securities", df, ["security_id"])
+
+        res = store.query_pl("SELECT * FROM securities")
+        assert res.height == 1

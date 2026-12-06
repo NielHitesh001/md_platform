@@ -1,0 +1,133 @@
+"""Mocked HTTP tests for TiingoAdapter and FredAdapter (no live network calls)."""
+
+from __future__ import annotations
+
+from datetime import date
+
+import httpx
+import pytest
+
+from marketdata.adapters import FredAdapter, TiingoAdapter
+from marketdata.config import MarketDataConfig
+
+
+def test_tiingo_pagination_and_429_backoff(monkeypatch) -> None:
+    monkeypatch.setenv("TIINGO_API_KEY", "test-tiingo-key")
+    cfg = MarketDataConfig(backoff_base_seconds=0.5, max_retries=3)
+
+    attempts = 0
+    sleep_delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        assert request.headers.get("Authorization") == "Token test-tiingo-key"
+        attempts += 1
+        if attempts <= 2:
+            return httpx.Response(429, json={"detail": "rate limit"})
+
+        offset = int(request.url.params.get("offset", "0"))
+        if offset == 0:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "date": "2024-01-02T00:00:00.000Z",
+                        "open": 100.0,
+                        "high": 102.0,
+                        "low": 99.0,
+                        "close": 101.0,
+                        "volume": 1000,
+                        "adjClose": 101.0,
+                    },
+                    {
+                        "date": "2024-01-03T00:00:00.000Z",
+                        "open": 101.0,
+                        "high": 103.0,
+                        "low": 100.0,
+                        "close": 102.0,
+                        "volume": 1100,
+                        "adjClose": 102.0,
+                    },
+                ],
+            )
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "date": "2024-01-04T00:00:00.000Z",
+                    "open": 102.0,
+                    "high": 104.0,
+                    "low": 101.0,
+                    "close": 103.0,
+                    "volume": 1200,
+                    "adjClose": 103.0,
+                }
+            ],
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    adapter = TiingoAdapter(cfg, client=client, sleep_fn=sleep_delays.append)
+    result = adapter.fetch(
+        ["AAPL"],
+        start_date=date(2024, 1, 2),
+        end_date=date(2024, 1, 4),
+        page_size=2,
+        security_id_map={"AAPL": "SEC_AAPL"},
+    )
+
+    assert sleep_delays == [0.5, 1.0]
+    assert result.table_name == "prices_daily"
+    assert result.data.height == 3
+    assert result.data["security_id"].to_list() == ["SEC_AAPL", "SEC_AAPL", "SEC_AAPL"]
+    assert result.data["close"].to_list() == [101.0, 102.0, 103.0]
+
+
+def test_tiingo_requires_api_key(monkeypatch) -> None:
+    monkeypatch.delenv("TIINGO_API_KEY", raising=False)
+    adapter = TiingoAdapter(MarketDataConfig())
+    with pytest.raises(ValueError, match="TIINGO_API_KEY"):
+        adapter.fetch(["AAPL"], start_date=date(2024, 1, 2), end_date=date(2024, 1, 3))
+
+
+def test_fred_adapter_release_timestamps_and_missing_value_logged(monkeypatch) -> None:
+    monkeypatch.setenv("FRED_API_KEY", "test-fred-key")
+    cfg = MarketDataConfig()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/series/release"):
+            return httpx.Response(200, json={"releases": [{"id": 10}]})
+        if path.endswith("/release/dates"):
+            return httpx.Response(
+                200,
+                json={"release_dates": [{"date": "2024-02-13"}]},
+            )
+        if path.endswith("/series/observations"):
+            return httpx.Response(
+                200,
+                json={
+                    "observations": [
+                        {"date": "2024-01-01", "value": "308.4", "realtime_start": "2024-02-13"},
+                        {"date": "2024-02-01", "value": ".", "realtime_start": "2024-03-12"},
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    adapter = FredAdapter(cfg, client=client)
+    result = adapter.fetch(["CPIAUCSL"])
+
+    assert result.table_name == "macro_series"
+    assert result.data.height == 1
+    assert result.data["value"].to_list() == [308.4]
+    assert result.data["released_at"][0].date() == date(2024, 2, 13)
+    assert result.report.rows_invalid == 1
+    assert result.report.issues[0].rule_name == "fred_missing_value"
+
+
+def test_fred_requires_api_key(monkeypatch) -> None:
+    monkeypatch.delenv("FRED_API_KEY", raising=False)
+    adapter = FredAdapter(MarketDataConfig())
+    with pytest.raises(ValueError, match="FRED_API_KEY"):
+        adapter.fetch(["CPIAUCSL"])

@@ -1,0 +1,390 @@
+#pragma once
+
+#include "archive_agent.hpp"
+#include "conflation_engine.hpp"
+#include "control_plane.hpp"
+#include "entitlements_gateway.hpp"
+#include "hot_symbol_isolation.hpp"
+#include "marketdata_hotpath.hpp"
+#include "numa_topology.hpp"
+#include "recovery_engine.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace md::platform {
+
+struct DrainReport {
+    std::size_t dist_events_drained{0};
+    std::size_t conflated_flushed{0};
+    std::uint64_t archive_events_drained{0};
+    bool all_rings_empty{false};
+    bool all_archival_flushed{false};
+};
+
+// End-to-End Orchestration Layer wiring:
+//   ABArbitrator + Recovery -> HotSymbolRouter -> TickerPlantPartition(s) ->
+//   Dual Rings (Distribution + Archive) -> BackgroundUploadAgent & DistributionGateway/Conflation.
+template <std::size_t NumSharedPartitions,
+          std::size_t RingCap,
+          std::size_t MaxInstruments,
+          std::size_t MaxSegmentEvents,
+          std::size_t NumFastLanePartitions = 1>
+class MarketDataPlatform {
+public:
+    static_assert(NumSharedPartitions >= 1, "At least one shared partition is required");
+    static_assert(NumFastLanePartitions >= 1, "At least one fast-lane partition is required");
+
+    static constexpr std::size_t kFirstFastLaneIdx = NumSharedPartitions;
+    static constexpr std::size_t kFastLaneIdx = NumSharedPartitions;
+    static constexpr std::size_t kTotalPartitions = NumSharedPartitions + NumFastLanePartitions;
+
+    MarketDataPlatform(md::archive::IObjectSink& object_sink,
+                       md::recovery::IReplayClient& replay_client,
+                       std::uint32_t venue_id = 1,
+                       std::uint64_t hot_threshold = 1000,
+                       std::uint64_t max_arch_bps = 10'000'000,
+                       std::uint64_t max_arch_iops = 1000,
+                       std::uint64_t conflation_interval_ns = 100'000'000ULL) noexcept
+        : venue_id_(venue_id),
+          replay_client_(replay_client),
+          router_(NumSharedPartitions),
+          control_(hot_threshold),
+          gateway_(entitlements_),
+          conflator_(conflation_interval_ns),
+          archive_agents_(make_archive_agents(
+              archive_rings_,
+              object_sink,
+              max_arch_bps,
+              max_arch_iops,
+              std::make_index_sequence<kTotalPartitions>{})) {}
+
+    // Feed Handler ingress: A/B arbitration, gap/stale marking, hot-symbol detection, partition route.
+    void on_feed_packet(md::hotpath::CanonicalEnvelope env,
+                        std::uint8_t line_flag,
+                        std::uint64_t now_ns) noexcept {
+        const auto life = control_.lifecycle();
+        if (life == md::control::PlatformLifecycleState::Draining ||
+            life == md::control::PlatformLifecycleState::Stopped) [[unlikely]] {
+            return;
+        }
+        const std::uint64_t prev_expected = arbitrator_.next_expected_seq();
+        const auto arb_res = arbitrator_.on_packet(env.header.venue_seq, line_flag);
+        if (arb_res == md::hotpath::ArbResult::DuplicateDiscarded) [[unlikely]] {
+            return;
+        }
+        if (arb_res == md::hotpath::ArbResult::GapDetected) [[unlikely]] {
+            alerts_.on_sequence_gap();
+            recovery_tracker_.mark_stale(
+                env.header.instrument_id, prev_expected, env.header.venue_seq - 1);
+            (void)replay_client_.request_replay(md::recovery::ReplayRequest{
+                .venue_id = venue_id_,
+                .instrument_id = env.header.instrument_id,
+                .from_seq = prev_expected,
+                .to_seq = env.header.venue_seq - 1,
+            });
+            // Emit explicit GapNotice into partition before processing the post-gap packet.
+            auto gap_env = md::recovery::make_gap_notice(
+                env.header.instrument_id,
+                venue_id_,
+                prev_expected,
+                env.header.venue_seq,
+                env.header.ingest_ts_ns);
+            route_and_process(gap_env, now_ns);
+            env.header.flags |= md::hotpath::kFlagStale;
+        } else if (recovery_tracker_.is_stale(env.header.instrument_id)) [[unlikely]] {
+            env.header.flags |= md::hotpath::kFlagStale;
+        }
+
+        // Single partition lookup reused for both hot-symbol migration check and dispatch.
+        std::size_t pid = router_.resolve_partition(env.header.instrument_id, env.header.venue_seq);
+        const auto rate = heatmap_.record(env.header.instrument_id, now_ns);
+        if (rate > control_.hot_symbol_threshold() && pid < NumSharedPartitions) [[unlikely]] {
+            const auto target_fast_lane = select_least_loaded_fast_lane();
+            if (control_.trigger_migration(
+                    router_, alerts_, env.header.instrument_id,
+                    target_fast_lane, env.header.venue_seq)) {
+                pid = router_.resolve_partition(env.header.instrument_id, env.header.venue_seq);
+            }
+        }
+
+        process_on_partition(pid, env, now_ns);
+    }
+
+    // Called when out-of-band TCP replay / snapshot+delta finishes reconciling an instrument.
+    void on_recovery_reconciled(md::hotpath::CanonicalEnvelope recovered_snapshot,
+                                std::uint64_t now_ns) noexcept {
+        recovery_tracker_.clear_stale(recovered_snapshot.header.instrument_id);
+        recovered_snapshot.header.flags |= md::hotpath::kFlagRecovered;
+        route_and_process(recovered_snapshot, now_ns);
+    }
+
+    // Drain distribution ring for M2M unconflated consumers + feed edge conflation for human UI.
+    template <typename M2MEmitFn>
+    std::size_t poll_distribution(std::size_t partition_idx,
+                                  std::uint64_t now_ns,
+                                  M2MEmitFn&& m2m_emit) noexcept {
+        std::size_t count = 0;
+        md::hotpath::CanonicalEnvelope env{};
+        while (dist_rings_[partition_idx].try_pop(env)) {
+            hops_.record_hops(
+                env.header.exchange_ts_ns, env.header.ingest_ts_ns, now_ns, now_ns);
+            m2m_emit(env);
+            conflator_.on_event(env);
+            ++count;
+        }
+        return count;
+    }
+
+    // Background archival poll across all partition archive rings.
+    void poll_archival(std::uint64_t now_ns) noexcept {
+        for (auto& agent : archive_agents_) {
+            agent.poll_once(now_ns);
+        }
+    }
+
+    void poll_archival_partition(std::size_t partition_idx, std::uint64_t now_ns) noexcept {
+        archive_agents_[partition_idx].poll_once(now_ns);
+    }
+
+    bool try_flush_all_archival(std::uint64_t now_ns) noexcept {
+        bool all_ok = true;
+        for (auto& agent : archive_agents_) {
+            if (!agent.try_flush(now_ns)) {
+                all_ok = false;
+            }
+        }
+        return all_ok;
+    }
+
+    // Applies NUMA / CPU-pinning policy for a given partition thread at startup.
+    bool bind_partition_affinity(std::size_t partition_idx,
+                                 IThreadPinningPolicy& policy,
+                                 std::int32_t numa_node = -1,
+                                 std::int32_t base_core = -1) const noexcept {
+        if (partition_idx >= kTotalPartitions) return false;
+        const bool is_fast = partition_idx >= kFirstFastLaneIdx;
+        return policy.apply_current_thread(make_partition_affinity(
+            static_cast<std::uint32_t>(partition_idx), is_fast, numa_node, base_core));
+    }
+
+    // Wait-free L2+LVC snapshot read for off-hot-path query threads.
+    [[nodiscard]] bool read_book_snapshot(
+        std::uint64_t instrument_id,
+        std::uint64_t venue_seq,
+        md::hotpath::CanonicalEnvelope& out_env,
+        md::hotpath::OrderBookL2<5>& out_book) const noexcept {
+        const std::size_t pid = router_.resolve_partition(instrument_id, venue_seq);
+        return partitions_[pid].read_book_snapshot(instrument_id, out_env, out_book);
+    }
+
+    [[nodiscard]] const md::hotpath::PartitionFanoutMetrics& partition_metrics(
+        std::size_t partition_idx) const noexcept {
+        return partitions_[partition_idx].fanout_metrics();
+    }
+
+    [[nodiscard]] std::size_t resolve_partition_for(std::uint64_t instrument_id,
+                                                    std::uint64_t venue_seq) const noexcept {
+        return router_.resolve_partition(instrument_id, venue_seq);
+    }
+
+    [[nodiscard]] md::control::ControlPlane& control() noexcept { return control_; }
+    [[nodiscard]] md::dist::EntitlementsCache<MaxInstruments>& entitlements() noexcept {
+        return entitlements_;
+    }
+    [[nodiscard]] md::dist::DistributionGateway<MaxInstruments>& gateway() noexcept {
+        return gateway_;
+    }
+    [[nodiscard]] md::dist::ConflationEngine<MaxInstruments>& conflator() noexcept {
+        return conflator_;
+    }
+    [[nodiscard]] md::archive::BackgroundUploadAgent<RingCap, MaxSegmentEvents>& archive_agent(
+        std::size_t partition_idx = 0) noexcept {
+        return archive_agents_[partition_idx];
+    }
+    [[nodiscard]] const md::recovery::InstrumentRecoveryTracker<MaxInstruments>& recovery_tracker()
+        const noexcept {
+        return recovery_tracker_;
+    }
+    // Graceful shutdown: halts ingress, drains all distribution & archival rings,
+    // flushes conflated human snapshots and archival segments, and marks Stopped when empty.
+    template <typename M2MEmitFn, typename ConflatedEmitFn>
+    DrainReport graceful_shutdown_drain(std::uint64_t now_ns,
+                                          M2MEmitFn&& m2m_emit,
+                                          ConflatedEmitFn&& conflated_emit) noexcept {
+        control_.set_lifecycle(md::control::PlatformLifecycleState::Draining);
+        DrainReport report{};
+
+        for (std::size_t p = 0; p < kTotalPartitions; ++p) {
+            report.dist_events_drained += poll_distribution(p, now_ns, m2m_emit);
+        }
+
+        report.conflated_flushed =
+            conflator_.flush_due(now_ns + conflator_.interval_ns(), conflated_emit);
+
+        const std::uint64_t before_arch = telemetry().archive_stats.events_consumed;
+        constexpr std::size_t kMaxDrainPasses = RingCap / MaxSegmentEvents + 4;
+        for (std::size_t pass = 0; pass < kMaxDrainPasses; ++pass) {
+            bool any_pending = false;
+            for (std::size_t p = 0; p < kTotalPartitions; ++p) {
+                if (!archive_rings_[p].empty()) {
+                    any_pending = true;
+                }
+                archive_agents_[p].poll_once(now_ns);
+            }
+            if (!any_pending) break;
+        }
+
+        report.all_archival_flushed = try_flush_all_archival(now_ns);
+        const std::uint64_t after_arch = telemetry().archive_stats.events_consumed;
+        report.archive_events_drained = after_arch - before_arch;
+
+        bool all_empty = true;
+        for (std::size_t p = 0; p < kTotalPartitions; ++p) {
+            if (!dist_rings_[p].empty() || !archive_rings_[p].empty()) {
+                all_empty = false;
+                break;
+            }
+        }
+        report.all_rings_empty = all_empty;
+
+        if (report.all_rings_empty && report.all_archival_flushed) {
+            control_.set_lifecycle(md::control::PlatformLifecycleState::Stopped);
+        }
+        return report;
+    }
+
+    [[nodiscard]] const md::hotpath::MultiHopLatencyTracker& latency_tracker() const noexcept {
+        return hops_;
+    }
+
+    [[nodiscard]] md::control::HealthStatus health_status() const noexcept {
+        double max_dist = 0.0;
+        double max_arch = 0.0;
+        md::archive::ArchiveTelemetry agg_arch{};
+        collect_ring_and_archive_stats(max_dist, max_arch, agg_arch);
+        return control_.check_health(alerts_, agg_arch, max_dist, max_arch);
+    }
+
+    [[nodiscard]] md::control::PlatformTelemetrySnapshot telemetry() const noexcept {
+        double max_dist = 0.0;
+        double max_arch = 0.0;
+        md::archive::ArchiveTelemetry agg_arch{};
+        collect_ring_and_archive_stats(max_dist, max_arch, agg_arch);
+        return control_.collect_telemetry(alerts_, hops_, agg_arch, max_dist, max_arch);
+    }
+
+private:
+    void collect_ring_and_archive_stats(double& max_dist,
+                                        double& max_arch,
+                                        md::archive::ArchiveTelemetry& agg_arch) const noexcept {
+        max_dist = 0.0;
+        max_arch = 0.0;
+        agg_arch = {};
+        for (std::size_t i = 0; i < kTotalPartitions; ++i) {
+            const double d = dist_rings_[i].fill_ratio();
+            const double a = archive_rings_[i].fill_ratio();
+            if (d > max_dist) max_dist = d;
+            if (a > max_arch) max_arch = a;
+            const auto& st = archive_agents_[i].telemetry();
+            agg_arch.events_consumed += st.events_consumed;
+            agg_arch.segments_flushed += st.segments_flushed;
+            agg_arch.bytes_uploaded += st.bytes_uploaded;
+            agg_arch.upload_failures += st.upload_failures;
+            agg_arch.rate_limit_deferrals += st.rate_limit_deferrals;
+        }
+    }
+
+    [[nodiscard]] std::uint32_t select_least_loaded_fast_lane() const noexcept {
+        std::size_t best_idx = kFirstFastLaneIdx;
+        std::uint64_t best_load = partitions_[kFirstFastLaneIdx].fanout_metrics().events_processed;
+        for (std::size_t i = kFirstFastLaneIdx + 1; i < kTotalPartitions; ++i) {
+            const auto load = partitions_[i].fanout_metrics().events_processed;
+            if (load < best_load) {
+                best_load = load;
+                best_idx = i;
+            }
+        }
+        return static_cast<std::uint32_t>(best_idx);
+    }
+
+    void route_and_process(const md::hotpath::CanonicalEnvelope& env,
+                           std::uint64_t now_ns) noexcept {
+        const std::size_t pid =
+            router_.resolve_partition(env.header.instrument_id, env.header.venue_seq);
+        process_on_partition(pid, env, now_ns);
+    }
+
+    void process_on_partition(std::size_t pid,
+                              const md::hotpath::CanonicalEnvelope& env,
+                              std::uint64_t now_ns) noexcept {
+        const bool dist_ok = partitions_[pid].process(env, now_ns);
+        if (!dist_ok) [[unlikely]] {
+            alerts_.on_edge_backpressure();
+        }
+        if (pid >= kFirstFastLaneIdx && (!dist_ok || dist_rings_[pid].fill_ratio() >= 0.90)) [[unlikely]] {
+            alerts_.on_fast_lane_overload();
+            if constexpr (NumFastLanePartitions > 1) {
+                const auto alt = select_least_loaded_fast_lane();
+                if (alt != pid && dist_rings_[alt].fill_ratio() < 0.75) {
+                    (void)control_.trigger_migration(
+                        router_, alerts_, env.header.instrument_id, alt, env.header.venue_seq);
+                }
+            }
+        }
+    }
+
+    template <std::size_t... Is>
+    static auto make_partitions(
+        std::array<md::hotpath::SpscRingBuffer<md::hotpath::CanonicalEnvelope, RingCap>,
+                   kTotalPartitions>& dist_rings,
+        std::array<md::hotpath::SpscRingBuffer<md::hotpath::CanonicalEnvelope, RingCap>,
+                   kTotalPartitions>& arch_rings,
+        std::index_sequence<Is...>) noexcept {
+        return std::array<md::hotpath::TickerPlantPartition<RingCap, MaxInstruments>,
+                          kTotalPartitions>{
+            md::hotpath::TickerPlantPartition<RingCap, MaxInstruments>(
+                Is, dist_rings[Is], arch_rings[Is])...};
+    }
+
+    template <std::size_t... Is>
+    static auto make_archive_agents(
+        std::array<md::hotpath::SpscRingBuffer<md::hotpath::CanonicalEnvelope, RingCap>,
+                   kTotalPartitions>& arch_rings,
+        md::archive::IObjectSink& sink,
+        std::uint64_t max_arch_bps,
+        std::uint64_t max_arch_iops,
+        std::index_sequence<Is...>) noexcept {
+        return std::array<md::archive::BackgroundUploadAgent<RingCap, MaxSegmentEvents>,
+                          kTotalPartitions>{
+            md::archive::BackgroundUploadAgent<RingCap, MaxSegmentEvents>(
+                arch_rings[Is], sink, max_arch_bps, max_arch_iops)...};
+    }
+
+    std::uint32_t venue_id_;
+    md::recovery::IReplayClient& replay_client_;
+    md::hotpath::ABArbitrator arbitrator_{1};
+    md::recovery::InstrumentRecoveryTracker<MaxInstruments> recovery_tracker_{};
+    md::hotpath::SymbolRateHeatmap<MaxInstruments> heatmap_{};
+    md::hotpath::HotSymbolRouter<64> router_;
+    md::hotpath::AlertCounters alerts_{};
+    md::hotpath::MultiHopLatencyTracker hops_{};
+    md::control::ControlPlane control_;
+    md::dist::EntitlementsCache<MaxInstruments> entitlements_{};
+    md::dist::DistributionGateway<MaxInstruments> gateway_;
+    md::dist::ConflationEngine<MaxInstruments> conflator_{100'000'000ULL};
+
+    std::array<md::hotpath::SpscRingBuffer<md::hotpath::CanonicalEnvelope, RingCap>,
+               kTotalPartitions> dist_rings_{};
+    std::array<md::hotpath::SpscRingBuffer<md::hotpath::CanonicalEnvelope, RingCap>,
+               kTotalPartitions> archive_rings_{};
+    std::array<md::hotpath::TickerPlantPartition<RingCap, MaxInstruments>, kTotalPartitions>
+        partitions_ = make_partitions(
+            dist_rings_, archive_rings_, std::make_index_sequence<kTotalPartitions>{});
+
+    std::array<md::archive::BackgroundUploadAgent<RingCap, MaxSegmentEvents>, kTotalPartitions>
+        archive_agents_;
+};
+
+}  // namespace md::platform
