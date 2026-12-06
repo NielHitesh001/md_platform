@@ -1,7 +1,7 @@
 [project]
 name = "marketdata"
 version = "1.0.0"
-description = "Local point-in-time-safe market data store for research and backtesting"
+description = "Local market data store for research and backtesting with tested point-in-time query behavior"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -29,6 +29,7 @@ build-backend = "hatchling.build"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = ["integration: opt-in tests requiring live external services and credentials"]
 
 [tool.ruff]
 line-length = 100

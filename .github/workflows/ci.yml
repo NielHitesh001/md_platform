@@ -35,6 +35,26 @@ jobs:
           CXX: g++-13
         run: python3 cpp/tests/run_sanitizers.py thread
 
+  clang-tidy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned clang-tidy
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang-tidy-18
+      - name: Run clang-tidy
+        run: clang-tidy-18 cpp/src/md_runtime_main.cpp cpp/tests/test_hotpath_allocations.cpp cpp/tests/test_shutdown_deadline.cpp cpp/tests/test_os_affinity.cpp -- -std=c++20 -Icpp/include
+
+  macos-cpp:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build runtime with strict warnings
+        run: c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp -o /tmp/md_runtime
+      - name: Run C++ regression suite
+        run: python3 cpp/tests/run_regression_suite.py
+
   python-and-shell:
     runs-on: ubuntu-24.04
     steps:

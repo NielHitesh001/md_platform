@@ -67,6 +67,8 @@ export TIINGO_API_KEY="your-tiingo-key"
 export FRED_API_KEY="your-fred-key"
 ```
 
+Live-provider smoke tests are opt-in and use only credentials already exported in the environment: run `uv run pytest -m integration`. Without `TIINGO_API_KEY` or `FRED_API_KEY`, the corresponding test is skipped. The default test run never makes these provider calls.
+
 ### CLI Usage
 
 ```bash
