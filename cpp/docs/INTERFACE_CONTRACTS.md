@@ -6,7 +6,7 @@ This document freezes the core binary, memory, and extension-point contracts for
 
 ## 1. Global Hot-Path Invariants
 
-1. **Allocation Design Goal**: The hot path uses fixed-capacity storage. There is no allocation-counter test yet, so zero dynamic allocation is not verified.
+1. **Allocation Design Goal**: The hot path uses fixed-capacity storage. `test_hotpath_allocations.cpp` verifies zero allocations during warmed SPSC push/pop, envelope construction, and partition fan-out. This bounded test does not prove zero allocation across every adapter, recovery, runtime, or library path; zero allocation remains a design goal beyond those measured paths.
 2. **Single-Writer Ownership**: Every `instrument_id` is owned by exactly one `TickerPlantPartition` at any point in time. Cross-partition migration (`HotSymbolRouter::begin_migration` / `complete_migration`) is strictly sequence-preserving around `cutoff_venue_seq`.
 3. **Sequencing and Observable Queue Pressure**: `TickerPlantPartition::process()` advances `partition_seq` for every processed event. The fixed-capacity latest-value cache can reject new instruments; that count is exported as `lvc_insert_failures_total`. Distribution and archival ring saturation can drop an enqueue; both paths increment counters, and the return value reports distribution enqueue failure.
 4. **Unconflated M2M Isolation**: `ConflationEngine` operates exclusively on the edge consumer copy; M2M consumers (`DistributionFanoutBus::publish_unconflated`) never observe conflated events.
@@ -34,7 +34,7 @@ This document freezes the core binary, memory, and extension-point contracts for
 | **Cloud Archival** | `md::archive::IObjectSink` / `IS3Transport` | [archive_agent.hpp](../include/archive_agent.hpp), [s3_object_sink.hpp](../include/s3_object_sink.hpp) | Cold-path interface under token-bucket limits; runtime transport currently rejects uploads. |
 | **Deep History** | `md::query::IArchiveHistoryReader` | [query_path.hpp](../include/query_path.hpp) | Off-hot-path reader; writes into caller-provided `CanonicalEnvelope*` buffer. |
 | **Distribution** | `md::dist::IDistributionTransport` / `IWireSender` | [distribution_transport.hpp](../include/distribution_transport.hpp) | `noexcept`, fixed-size publish interface; allocation behavior is unmeasured. |
-| **CPU / NUMA** | `md::platform::IThreadPinningPolicy` | [numa_topology.hpp](../include/numa_topology.hpp) | Applied by startup configuration helpers; verify host-specific affinity behavior before deployment. |
+| **CPU / NUMA** | `md::platform::IThreadPinningPolicy` | [numa_topology.hpp](../include/numa_topology.hpp) | The runtime validates assignments; on Linux it applies the requested CPU for partition 0 to the single runtime thread. macOS remains validation-only. There are no per-partition worker threads. |
 | **Control & Config** | `md::control::ControlPlane` / `md::config::PlatformConfig` | [control_plane.hpp](../include/control_plane.hpp), [platform_config.hpp](../include/platform_config.hpp) | Startup config uses fixed-size storage; runtime mutations are intended to go through `ControlPlane`. |
 
 ---

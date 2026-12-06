@@ -1,6 +1,6 @@
 # ADR: Milestone A Runtime Decisions
 
-- **Status**: Accepted (Milestone A, `v1.0.0` / Contract `v1.0`)
+- **Status**: Historical decision record (Milestone A, `v1.0.0` / Contract `v1.0`); not current release qualification.
 - **Context**: `md_platform` must ship as a standalone, dependency-free C++20 runtime binary (`md_runtime`) with deterministic startup validation, health/metrics endpoints, and clean signal-driven shutdown while preserving all `v1.0` hot-path invariants and zero third-party runtime dependencies.
 
 ## Decision 1: Strict `key = value` Configuration Format
@@ -16,9 +16,9 @@
 ## Decision 3: Fail-Fast CPU/NUMA Assignment Validation
 
 - **Choice**: Validate CPU bounds (`[0, host_cores - 1]`), core uniqueness across latency-critical partitions (unless `allow_overlapping_cores = true` or `--allow-overlapping-cores`), NUMA node alignment (`nic_numa` vs `effective_partition_numa`), and `contract_version == 1.0` in `validate_runtime_safety()` **before** creating `MarketDataPlatform` or starting threads.
-- **Rationale**: Invalid core assignments or contract mismatches fail with a specific non-zero exit code (`3`). The current runtime uses `RecordingPinningPolicy`; it validates and records assignments but does not apply OS affinity or create per-partition worker threads. On platforms without sysfs NIC NUMA detection (e.g., macOS), `nic_numa == -1` emits a warning when `numa_node >= 0` is configured.
+- **Rationale**: Invalid core assignments or contract mismatches fail with a specific non-zero exit code (`3`). There are no per-partition worker threads. Linux applies a requested partition-0 CPU to the single runtime thread; macOS remains validation-only. On platforms without sysfs NIC NUMA detection (e.g., macOS), `nic_numa == -1` emits a warning when `numa_node >= 0` is configured.
 
 ## Decision 4: Two-Stage Signal-Driven Graceful Shutdown
 
-- **Choice**: Install `sigaction` handlers for `SIGTERM` and `SIGINT` using a self-pipe to wake the main ingest/control loop. The first signal calls `graceful_shutdown_drain()` with a monotonic timestamp and stops `RuntimeHttpServer`. A second signal forces immediate exit via `std::_Exit(128 + sig)`.
-- **Rationale**: The first signal starts a synchronous best-effort drain and the second signal forces immediate exit. `force_exit_timeout_ms` is parsed but no wall-clock deadline is enforced; a future blocking sink must provide its own I/O timeout before the drain can claim bounded completion.
+- **Choice**: Install `sigaction` handlers for `SIGTERM` and `SIGINT` using a self-pipe to wake the main ingest/control loop. The first signal calls `graceful_shutdown_drain()` with a monotonic timestamp and stops `RuntimeHttpServer`. A process watchdog enforces `force_exit_timeout_ms` and exits with code `6` if synchronous drain has not finished. A second signal forces immediate exit via `std::_Exit(128 + sig)`.
+- **Rationale**: The watchdog bounds process lifetime, but a timeout is abrupt and does not establish that pending archive data was persisted. The second signal forces immediate exit via `std::_Exit(128 + sig)`.

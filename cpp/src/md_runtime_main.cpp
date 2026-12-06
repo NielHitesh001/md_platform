@@ -1,10 +1,12 @@
 #include "itch_adapter.hpp"
 #include "live_feed_ingest.hpp"
 #include "metrics_exporter.hpp"
+#include "os_affinity.hpp"
 #include "platform_config.hpp"
 #include "platform_version.hpp"
 #include "runtime_http_server.hpp"
 #include "s3_object_sink.hpp"
+#include "shutdown_deadline.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -378,6 +380,17 @@ int main(int argc, char** argv) {
                   << static_cast<int>(deploy_res.error) << "): " << deploy_res.message << "\n";
         return 3;
     }
+#if defined(__linux__)
+    const auto requested_cpu = cfg.effective_partition_cpu(0);
+    if (requested_cpu >= 0) {
+        const int affinity_error = md::platform::apply_current_thread_cpu_affinity(requested_cpu);
+        if (affinity_error != 0) {
+            std::cerr << "[ERROR] Failed to apply Linux runtime-thread CPU affinity to CPU "
+                      << requested_cpu << ": " << std::strerror(affinity_error) << "\n";
+            return 3;
+        }
+    }
+#endif
 
     if (!install_signal_handlers()) {
         std::cerr << "[ERROR] Failed to install SIGTERM/SIGINT signal handlers\n";
@@ -436,6 +449,8 @@ int main(int argc, char** argv) {
                   << cfg.fast_lane_partitions << "F"
                   << " host_cores=" << avail_cores
                   << " nic_numa=" << nic_numa << "\n";
+        std::cout << "[INFO] replay=recorded-file-only tcp_exchange_replay=not-live"
+                     " per_partition_workers=not-implemented\n";
         for (std::size_t p = 0; p < pinning.applied_count(); ++p) {
             const auto& sp = pinning.applied(p);
             std::cout << "[INFO] pinning partition=" << p
@@ -541,6 +556,8 @@ int main(int argc, char** argv) {
     }
 
     udp_rx->request_stop();
+    md::runtime::ShutdownDeadline shutdown_deadline(
+        std::chrono::milliseconds(cfg.force_exit_timeout_ms));
     const auto drain = platform->graceful_shutdown_drain(
         static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -549,6 +566,7 @@ int main(int argc, char** argv) {
         [](const md::hotpath::CanonicalEnvelope&) noexcept {},
         [](const md::hotpath::CanonicalEnvelope&) noexcept {});
     http_srv.stop();
+    shutdown_deadline.finish();
 
     std::cout << "[INFO] Graceful shutdown complete: rings_empty="
               << (drain.all_rings_empty ? "true" : "false")

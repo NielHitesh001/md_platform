@@ -24,3 +24,7 @@
 - **Context**: Network I/O (S3 uploads, TCP replay) and operational controls (health checks, graceful drain, entitlement updates) have unbounded latency.
 - **Decision**: S3 uploads can be supplied through `S3ObjectSink` + `IBackoffPolicy` behind `BackgroundUploadAgent` rate limiters; entitlements use `EntitlementsCache`; `ControlPlane` exposes lifecycle and health state. The bundled runtime rejects archival writes and logs replay requests instead of contacting external services.
 - **Consequences**: Cloud SDKs and control-plane endpoints can be swapped or extended independently of the core hot path.
+
+## Runtime Scope and Allocation Evidence
+
+The runtime processes feed events on one main thread and does not run per-partition worker threads. Zero hot-path allocation remains a design goal; `test_hotpath_allocations.cpp` measures warmed SPSC push/pop, envelope construction, and `TickerPlantPartition` fan-out paths. This test does not establish zero allocation for adapters, recovery, runtime, or every possible code path.

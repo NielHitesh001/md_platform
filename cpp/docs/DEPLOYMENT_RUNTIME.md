@@ -2,8 +2,8 @@
 
 ## 1. Library vs. Runtime Separation
 
-- **Core Library (`cpp/include/`)**: Header-only C++20 (`md::hotpath`, `md::adapters`, `md::recovery`, `md::dist`, `md::archive`, `md::query`, `md::control`, `md::config`, `md::platform`, `md::ingest`). Contains no `main()` entrypoint. Zero hot-path allocation is a design invariant without an allocation-counter test yet.
-- **Thin Runtime Layer (`cpp/src/md_runtime_main.cpp`)**: Parses CLI flags and key=value configuration, validates CPU/NUMA assignments, wires UDP/recorded-feed ingestion, serves `/healthz`, `/readyz`, `/metrics` on a cold-path thread, and calls `graceful_shutdown_drain()` on `SIGTERM`/`SIGINT`. The current runtime has no per-partition worker threads and records, but does not apply, CPU affinity. Its replay client only logs requests, and its archival transport rejects uploads; these gaps prevent production use.
+- **Core Library (`cpp/include/`)**: Header-only C++20 (`md::hotpath`, `md::adapters`, `md::recovery`, `md::dist`, `md::archive`, `md::query`, `md::control`, `md::config`, `md::platform`, `md::ingest`). Contains no `main()` entrypoint. Zero hot-path allocation is a design goal; the allocation-counter test covers warmed ring push/pop, envelope construction, and partition fan-out only.
+- **Thin Runtime Layer (`cpp/src/md_runtime_main.cpp`)**: Parses CLI flags and key=value configuration, validates CPU/NUMA assignments, wires UDP/recorded-feed ingestion, serves `/healthz`, `/readyz`, `/metrics` on a cold-path thread, and calls `graceful_shutdown_drain()` on `SIGTERM`/`SIGINT`. The runtime has no per-partition worker threads. On Linux, a requested CPU for partition 0 is applied to the single runtime thread; macOS validates and records assignments without OS affinity. Its replay client only logs requests, and its archival transport rejects uploads; these gaps prevent production use.
 
 ---
 
@@ -57,9 +57,11 @@ For a non-blocking one-shot verification with Prometheus snapshot printed to std
 ```
 
 > [!NOTE]
-> The current runtime validates and records the requested core assignments, but does not create per-partition threads or apply OS affinity. `--allow-overlapping-cores` relaxes validation; it does not pin threads.
+> The runtime does not create per-partition worker threads. Linux applies the requested CPU for partition 0 to the single runtime thread when pinning is configured. macOS validates and records assignments without OS affinity. `--allow-overlapping-cores` relaxes validation.
 
 ### 3.4 With Recorded-Feed Replay
+
+The startup banner states `tcp_exchange_replay=not-live`. `--replay-file` reads a local capture; exchange replay requests remain logging-only.
 
 The `--replay-file <path>` flag ingests a binary capture formatted as `[4-byte big-endian length][MoldUDP64 datagram]...`:
 
@@ -154,7 +156,7 @@ md_platform_sequence_gaps_total{venue_id="1"} 0
 
 ## 6. Linux Core Isolation Guidance (Not Applied by This Runtime)
 
-These host settings may help a future pinned-worker deployment. The current runtime does not apply CPU affinity or NUMA memory binding. Measure any eventual implementation on the target host before setting an SLA:
+These host settings may help a future pinned-worker deployment. The current runtime does not apply NUMA memory binding. Linux applies the requested CPU for partition 0 to its single runtime thread; macOS remains validation-only. Measure any eventual implementation on the target host before setting an SLA:
 1. Isolate hot-path cores in kernel boot args: `isolcpus=2-9 nohz_full=2-9 rcu_nocbs=2-9`.
 2. Bind process memory to the NIC's local NUMA node:
    ```bash
@@ -189,7 +191,7 @@ These host settings may help a future pinned-worker deployment. The current runt
    - `md_runtime` immediately logs `Shutdown signal (15) received; starting graceful_shutdown_drain...`
    - Calls `platform->graceful_shutdown_drain(...)` which transitions `lifecycle` to `Draining` (`/readyz` returns `503`), halts ingress, drains distribution/archive rings, and logs:
      `Graceful shutdown complete: rings_empty=true archival_flushed=... ...`. The bundled runtime rejects S3 uploads, so archival data causes a failed drain and process exit code `5` until a real transport is configured.
-   - Sending a **second** `SIGTERM`/`SIGINT` forces immediate exit (`_Exit(128 + sig)`). The configured `force_exit_timeout_ms` is not currently enforced as a wall-clock deadline; a blocking external sink can extend the first-signal drain.
+   - Sending a **second** `SIGTERM`/`SIGINT` forces immediate exit (`_Exit(128 + sig)`). `force_exit_timeout_ms` starts a process-level watchdog; if drain or external I/O remains blocked through the deadline, the process exits immediately with code `6`. This guarantees process termination, not completion or persistence of queued data.
 2. **State Lost vs. State Recovered on Restart**:
    - **Lost (ephemeral in-memory)**: Current LVC top-of-book snapshot, per-partition ring buffers, and hot-symbol classification counters.
    - **Preserved**: Static config and entitlements in `.conf`. The bundled runtime has no durable S3 uploader or exchange replay client, so it cannot promise historical persistence or sequence continuity after restart.
@@ -221,7 +223,7 @@ These host settings may help a future pinned-worker deployment. The current runt
 ```bash
 python3 cpp/tests/run_regression_suite.py
 ```
-- **Correctness Gate**: All 18 `cpp/tests/test_*.cpp` suites and `md_runtime_main.cpp` must compile under `-std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic` and exit `0`.
+- **Correctness Gate**: All discovered `cpp/tests/test_*.cpp` programs and `md_runtime_main.cpp` must compile under `-std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic` and exit `0`.
 - **Performance Gate**: Compares `ns/msg` against [regression_baselines.json](../tests/regression_baselines.json) (`default_max_regression_pct: 35.0%`). Results are host-specific and should not be treated as service-level latency guarantees.
 
 ---

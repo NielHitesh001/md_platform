@@ -99,6 +99,10 @@ def run_thread_sanitized_runtime(binary: Path, root: Path) -> None:
             raise RuntimeError("ThreadSanitizer reported a runtime race")
         if proc.returncode != 5 or "archival_flushed=false" not in output:
             raise RuntimeError("Runtime did not report the unavailable archival transport failure")
+        if "tcp_exchange_replay=not-live" not in output:
+            raise RuntimeError(
+                "Runtime startup did not disclose that TCP exchange replay is not live"
+            )
         print("[PASS thread] runtime UDP + concurrent HTTP metrics + explicit archival failure")
     finally:
         if proc.poll() is None:
