@@ -1,6 +1,15 @@
 build/
+.venv/
+data/
+*.duckdb
+*.duckdb.wal
+*.parquet
 *.o
 *.dSYM/
 .DS_Store
 __pycache__/
 *.pyc
+.env
+.env.*
+!.env.example
+*.local.conf
