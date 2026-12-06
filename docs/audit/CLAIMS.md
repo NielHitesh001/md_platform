@@ -104,3 +104,37 @@ Audit date: 2026-12-06. Line references identify the checked-out final documenta
 
 `CONTRIBUTING.md`, `SECURITY.md`, and the new `ADR_RACE_FREE_RECOVERY.md` state commands, reporting channels, and concurrency rationale. They were checked against workflow, code, and regression/sanitizer results. No claim is made that external sink integrations, live credentials, allocation counts, or production SLAs were validated.
 
+## Follow-up pass evidence (2026-12-06)
+
+| Open item | Updated verdict | Evidence and commit |
+|---|---|---|
+| A1 README point-in-time wording | RESOLVED as a documentation claim | README now limits coverage to tested as-of/restatement, date-boundary, split, and idempotence cases and explicitly excludes provider-level correctness. `uv run pytest -v` (27 passed, 2 credential-gated skips). Commit `e0d7731`. FRED vintage correctness remains UNVERIFIABLE. |
+| A2 Polars performance rationale | RESOLVED | Removed “minimal overhead”; rationale now describes types, alignment, and Arrow interoperability only. Commit `e0d7731`. |
+| A3 zero-allocation wording and measurement | PARTIALLY RESOLVED | `test_hotpath_allocations.cpp` uses global allocation operators and passes after warm-up for SPSC ring push/pop, envelope construction, and `TickerPlantPartition` fan-out: `python3 cpp/tests/run_regression_suite.py`; ASan/UBSan/TSan runs also passed. Claim is limited to those paths; all other paths remain UNVERIFIABLE. Commit `ea9d7ad`. |
+| A4 historical drill report | RESOLVED | Prominent historical/non-qualification banner added; historical observations were not edited. `validation/CURRENT_DRILL.md` provides current steps and expected archival failure. Commit `e0d7731`. |
+| A5 historical implementation and milestone reports | RESOLVED | Both clearly identify historical status and disclaim current qualification. Commit `e0d7731`. |
+| B1 shutdown deadline | RESOLVED for bounded process termination | `ShutdownDeadline` watchdog calls `_Exit(6)` when shutdown remains blocked. `test_shutdown_deadline.cpp` blocks indefinitely in a child and asserts code 6 in a 100 ms–2 s tolerance. Passed in regression, ASan, UBSan, and TSan commands. This guarantees process exit, not data persistence. Commit `ea9d7ad`. |
+| B2 allocation counter | PARTIALLY RESOLVED | Zero allocations observed for the warmed paths listed under A3. It is not a whole-library proof, so the broad claim remains a design goal. Test: `test_hotpath_allocations.cpp`; command and commit as above. |
+| B3 CPU affinity | PARTIALLY RESOLVED | Linux uses `pthread_setaffinity_np` on the single runtime thread when partition 0 pinning is requested; `test_os_affinity.cpp` verifies the read-back mask on Linux. macOS is validation-only. Local macOS test compiles but its Linux assertion branch is skipped; Linux CI job is configured but hosted execution is pending. Commit `ea9d7ad`; workflow `427d56c`. |
+| B4 per-partition worker threads | RESOLVED as a limitation disclosure; NOT IMPLEMENTED | README, deployment guide, ADRs, and TODO state plainly that feed events run on one main thread. No workers were added. Commits `e0d7731`, `ea9d7ad`. |
+| B5 replay over TCP | RESOLVED as a limitation disclosure; NOT IMPLEMENTED | Startup banner prints `tcp_exchange_replay=not-live`; TSan runtime integration asserts this string. `python3 cpp/tests/run_sanitizers.py thread` passed. Commit `ea9d7ad`. |
+| B6 S3 transport | RESOLVED as a limitation disclosure; NOT IMPLEMENTED | No dependency added. Runtime TSan integration queues data, asserts exit code 5 and `archival_flushed=false`. Real S3 persistence is UNVERIFIABLE until a transport and credentials are supplied. Commit `ea9d7ad`. |
+| B7 Linux-only paths | PARTIALLY RESOLVED | Linux affinity code and test added; Linux strict build/regression/sanitizer jobs use Ubuntu 24.04 and pinned `g++-13` in CI. No hosted CI execution was available in this work session, so Linux compilation/execution is NOT YET VERIFIED. Commit `ea9d7ad`; workflow `427d56c`. |
+| C1 clang-tidy | PARTIALLY RESOLVED | `.clang-tidy` and a `clang-tidy-18` CI job were added. Local `command -v clang-tidy` returned no binary; hosted CI result pending. It is NOT RUN locally and is not claimed as passing. Commit `427d56c`. |
+| C2 platform matrix | PARTIALLY RESOLVED | Linux GCC 13 build/regression/ASan/UBSan/TSan and macOS 15 build/regression jobs are configured. Local macOS strict build, regression, ASan, UBSan, and TSan passed. Hosted Linux/macOS jobs have not run during this pass. Commands: `c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp -o build/md_runtime`; `python3 cpp/tests/run_regression_suite.py`; `python3 cpp/tests/run_sanitizers.py address`; `python3 cpp/tests/run_sanitizers.py undefined`; `python3 cpp/tests/run_sanitizers.py thread`. Commits `ea9d7ad`, `427d56c`. |
+| C3 live providers | RESOLVED as opt-in test coverage; LIVE BEHAVIOR UNVERIFIABLE | `tests/test_live_providers.py` requires the respective environment key and is marked integration. `uv run pytest -v` reported 27 passed and 2 skipped because keys were absent. How to opt in is in README. No fake keys or live calls were used. Commit `427d56c`. |
+| C4 checked-in logs | RESOLVED | No `logs/baseline/` or `logs/final/` directories exist. The retained `validation/*.txt` records were inspected and contain no local absolute workspace paths, usernames, or hostnames; provenance/retention is described in `BASELINE_AND_FINAL.md`. |
+| C5 TSan | RESOLVED locally; Linux CI pending | `python3 cpp/tests/run_sanitizers.py thread` passed locally, including UDP/HTTP runtime, unavailable archival failure, startup replay disclosure, and all C++ programs. Linux TSan job is configured but hosted run pending. Commits `ea9d7ad`, `427d56c`. |
+
+## Known limitations at release
+
+- **Real S3 persistence: UNVERIFIABLE / NOT IMPLEMENTED.** Bundled transport rejects uploads; queued archival data makes runtime shutdown fail with code 5.
+- **TCP exchange replay: NOT IMPLEMENTED.** The runtime replay client logs requests; only local recorded-file ingestion is available.
+- **Per-partition worker threads: NOT IMPLEMENTED.** The runtime processes feed events on one main thread.
+- **Live provider behavior: UNVERIFIABLE.** Tiingo/FRED integration tests were skipped without credentials; mocked tests do not qualify provider behavior.
+- **Allocation sites outside measured paths: UNVERIFIABLE.** Counter coverage is limited to warmed ring push/pop, envelope creation, and partition fan-out.
+- **FRED vintage correctness: UNVERIFIABLE.** Release timestamps include heuristic fallbacks not compared against provider vintage data.
+- **clang-tidy status: NOT RUN locally.** Configuration and CI job exist; hosted result is pending.
+- **Historical drill report: NOT CURRENT QUALIFICATION.** Its reported `archival_flushed=true` conflicts with the current rejecting transport; see its banner and `validation/CURRENT_DRILL.md`.
+- **Linux execution: PENDING CI.** Linux-specific affinity implementation and tests are configured in CI; this audit ran on macOS only.
+
