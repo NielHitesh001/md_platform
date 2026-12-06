@@ -146,6 +146,7 @@ void test_forced_gaps_and_replay_recovery() {
     // Reconcile out-of-band replay for instrument 101.
     ts += 1000;
     platform->on_recovery_reconciled(make_equity(101, 8, 102'000'000'000LL, ts), ts);
+    assert(platform->poll_recovery_updates() == 1);
     assert(!platform->recovery_tracker().is_stale(101));
 
     // Second forced gap: jump 8 -> 12; replay client now accepts.
@@ -156,6 +157,7 @@ void test_forced_gaps_and_replay_recovery() {
     assert(platform->recovery_tracker().is_stale(101));
     ts += 1000;
     platform->on_recovery_reconciled(make_equity(101, 12, 103'000'000'000LL, ts), ts);
+    assert(platform->poll_recovery_updates() == 1);
     assert(!platform->recovery_tracker().is_stale(101));
 
     for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
@@ -420,6 +422,7 @@ void test_partial_crash_and_cold_restart() {
 
     ts += 1000;
     p2->on_recovery_reconciled(make_equity(300, 7, 23'000'000'000LL, ts), ts);
+    assert(p2->poll_recovery_updates() == 1);
     assert(!p2->recovery_tracker().is_stale(300));
 
     // Graceful drain must reject any subsequent ingress once Draining/Stopped.

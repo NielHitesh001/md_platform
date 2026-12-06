@@ -75,6 +75,7 @@ void test_regulatory_audit_cold_path_isolation() {
     // Gap (seq 2 -> 4) with clock skew > 50us (200us) + recovery
     platform->on_feed_packet(make_event(10, 4, 3'000'000, 3'200'000), kFlagLineA, 3'200'500);
     platform->on_recovery_reconciled(make_event(10, 4, 3'500'000, 3'501'000), 3'501'500);
+    assert(platform->poll_recovery_updates() == 1);
 
     // Flush archival on cold thread -> AuditingObjectSink invokes Rts25ClockAuditHook
     platform->poll_archival(1'000'000'000ULL);

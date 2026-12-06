@@ -27,11 +27,12 @@ template <std::size_t MaxInstruments>
 class InstrumentRecoveryTracker {
 public:
     struct State {
-        std::uint64_t instrument_id{0};
-        std::uint64_t gap_from_seq{0};
-        std::uint64_t gap_to_seq{0};
-        bool stale{false};
-        bool occupied{false};
+        std::atomic<std::uint64_t> instrument_id{0};
+        std::atomic<std::uint64_t> gap_from_seq{0};
+        std::atomic<std::uint64_t> gap_to_seq{0};
+        std::atomic<bool> stale{false};
+        std::atomic<bool> recovery_pending{false};
+        std::atomic<bool> occupied{false};
     };
 
     void mark_stale(std::uint64_t instrument_id,
@@ -40,12 +41,14 @@ public:
         const auto idx = instrument_id % MaxInstruments;
         for (std::size_t i = 0; i < MaxInstruments; ++i) {
             auto& s = states_[(idx + i) % MaxInstruments];
-            if (!s.occupied || s.instrument_id == instrument_id) {
-                s.instrument_id = instrument_id;
-                s.gap_from_seq = from_seq;
-                s.gap_to_seq = to_seq;
-                s.stale = true;
-                s.occupied = true;
+            if (!s.occupied.load(std::memory_order_acquire) ||
+                s.instrument_id.load(std::memory_order_relaxed) == instrument_id) {
+                s.instrument_id.store(instrument_id, std::memory_order_relaxed);
+                s.gap_from_seq.store(from_seq, std::memory_order_relaxed);
+                s.gap_to_seq.store(to_seq, std::memory_order_relaxed);
+                s.stale.store(true, std::memory_order_release);
+                s.recovery_pending.store(false, std::memory_order_release);
+                s.occupied.store(true, std::memory_order_release);
                 return;
             }
         }
@@ -55,11 +58,61 @@ public:
         const auto idx = instrument_id % MaxInstruments;
         for (std::size_t i = 0; i < MaxInstruments; ++i) {
             auto& s = states_[(idx + i) % MaxInstruments];
-            if (!s.occupied) return;
-            if (s.instrument_id == instrument_id) {
-                s.stale = false;
-                s.gap_from_seq = 0;
-                s.gap_to_seq = 0;
+            if (!s.occupied.load(std::memory_order_acquire)) return;
+            if (s.instrument_id.load(std::memory_order_relaxed) == instrument_id) {
+                s.stale.store(false, std::memory_order_release);
+                s.recovery_pending.store(false, std::memory_order_release);
+                s.gap_from_seq.store(0, std::memory_order_relaxed);
+                s.gap_to_seq.store(0, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+
+    [[nodiscard]] bool clear_stale(std::uint64_t instrument_id,
+                                   std::uint64_t recovered_through_seq) noexcept {
+        const auto idx = instrument_id % MaxInstruments;
+        for (std::size_t i = 0; i < MaxInstruments; ++i) {
+            auto& s = states_[(idx + i) % MaxInstruments];
+            if (!s.occupied.load(std::memory_order_acquire)) return true;
+            if (s.instrument_id.load(std::memory_order_relaxed) == instrument_id) {
+                if (!s.stale.load(std::memory_order_acquire)) return true;
+                if (recovered_through_seq < s.gap_to_seq.load(std::memory_order_acquire)) {
+                    s.recovery_pending.store(false, std::memory_order_release);
+                    return false;
+                }
+                s.stale.store(false, std::memory_order_release);
+                s.recovery_pending.store(false, std::memory_order_release);
+                s.gap_from_seq.store(0, std::memory_order_relaxed);
+                s.gap_to_seq.store(0, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool try_mark_recovery_pending(std::uint64_t instrument_id) noexcept {
+        const auto idx = instrument_id % MaxInstruments;
+        for (std::size_t i = 0; i < MaxInstruments; ++i) {
+            auto& s = states_[(idx + i) % MaxInstruments];
+            if (!s.occupied.load(std::memory_order_acquire)) return false;
+            if (s.instrument_id.load(std::memory_order_relaxed) == instrument_id) {
+                if (!s.stale.load(std::memory_order_acquire)) return false;
+                bool expected = false;
+                return s.recovery_pending.compare_exchange_strong(
+                    expected, true, std::memory_order_acq_rel, std::memory_order_relaxed);
+            }
+        }
+        return false;
+    }
+
+    void cancel_recovery_pending(std::uint64_t instrument_id) noexcept {
+        const auto idx = instrument_id % MaxInstruments;
+        for (std::size_t i = 0; i < MaxInstruments; ++i) {
+            auto& s = states_[(idx + i) % MaxInstruments];
+            if (!s.occupied.load(std::memory_order_acquire)) return;
+            if (s.instrument_id.load(std::memory_order_relaxed) == instrument_id) {
+                s.recovery_pending.store(false, std::memory_order_release);
                 return;
             }
         }
@@ -69,10 +122,23 @@ public:
         const auto idx = instrument_id % MaxInstruments;
         for (std::size_t i = 0; i < MaxInstruments; ++i) {
             const auto& s = states_[(idx + i) % MaxInstruments];
-            if (!s.occupied) return false;
-            if (s.instrument_id == instrument_id) return s.stale;
+            if (!s.occupied.load(std::memory_order_acquire)) return false;
+            if (s.instrument_id.load(std::memory_order_relaxed) == instrument_id) {
+                return s.stale.load(std::memory_order_acquire);
+            }
         }
         return false;
+    }
+
+    [[nodiscard]] std::uint64_t stale_count() const noexcept {
+        std::uint64_t count = 0;
+        for (const auto& state : states_) {
+            if (state.occupied.load(std::memory_order_acquire) &&
+                state.stale.load(std::memory_order_acquire)) {
+                ++count;
+            }
+        }
+        return count;
     }
 
 private:

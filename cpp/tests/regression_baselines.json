@@ -1,5 +1,14 @@
 {
-  "compiler_flags": ["-std=c++20", "-O3", "-Wall", "-Wextra", "-Werror"],
+  "compiler_flags": [
+    "-std=c++20",
+    "-O3",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wshadow",
+    "-Wconversion",
+    "-Wpedantic"
+  ],
   "default_max_regression_pct": 35.0,
   "benchmarks": {
     "2S+1F 0%-skew": {

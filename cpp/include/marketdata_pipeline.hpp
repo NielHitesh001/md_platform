@@ -23,6 +23,74 @@ struct DrainReport {
     bool all_archival_flushed{false};
 };
 
+struct RecoveryUpdate {
+    md::hotpath::CanonicalEnvelope snapshot{};
+    std::uint64_t now_ns{0};
+};
+
+// Bounded MPSC mailbox: replay workers publish updates, the feed owner applies them.
+template <std::size_t Capacity>
+class RecoveryUpdateQueue {
+    static_assert(Capacity >= 2 && (Capacity & (Capacity - 1)) == 0);
+    static_assert(std::is_trivially_copyable_v<RecoveryUpdate>);
+
+    struct Cell {
+        std::atomic<std::size_t> sequence{0};
+        RecoveryUpdate update{};
+    };
+
+public:
+    RecoveryUpdateQueue() noexcept {
+        for (std::size_t i = 0; i < Capacity; ++i) {
+            cells_[i].sequence.store(i, std::memory_order_relaxed);
+        }
+    }
+
+    RecoveryUpdateQueue(const RecoveryUpdateQueue&) = delete;
+    RecoveryUpdateQueue& operator=(const RecoveryUpdateQueue&) = delete;
+
+    [[nodiscard]] bool try_push(const RecoveryUpdate& update) noexcept {
+        std::size_t pos = enqueue_pos_.load(std::memory_order_relaxed);
+        Cell* cell = nullptr;
+        for (;;) {
+            cell = &cells_[pos & kMask];
+            const std::size_t seq = cell->sequence.load(std::memory_order_acquire);
+            const auto diff = static_cast<std::intptr_t>(seq) - static_cast<std::intptr_t>(pos);
+            if (diff == 0) {
+                if (enqueue_pos_.compare_exchange_weak(
+                        pos, pos + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                    break;
+                }
+            } else if (diff < 0) {
+                return false;
+            } else {
+                pos = enqueue_pos_.load(std::memory_order_relaxed);
+            }
+        }
+        cell->update = update;
+        cell->sequence.store(pos + 1, std::memory_order_release);
+        return true;
+    }
+
+    [[nodiscard]] bool try_pop(RecoveryUpdate& update) noexcept {
+        Cell& cell = cells_[dequeue_pos_ & kMask];
+        const std::size_t seq = cell.sequence.load(std::memory_order_acquire);
+        const auto diff = static_cast<std::intptr_t>(seq) -
+                          static_cast<std::intptr_t>(dequeue_pos_ + 1);
+        if (diff != 0) return false;
+        update = cell.update;
+        cell.sequence.store(dequeue_pos_ + Capacity, std::memory_order_release);
+        ++dequeue_pos_;
+        return true;
+    }
+
+private:
+    static constexpr std::size_t kMask = Capacity - 1;
+    std::array<Cell, Capacity> cells_{};
+    std::atomic<std::size_t> enqueue_pos_{0};
+    std::size_t dequeue_pos_{0};
+};
+
 // End-to-End Orchestration Layer wiring:
 //   ABArbitrator + Recovery -> HotSymbolRouter -> TickerPlantPartition(s) ->
 //   Dual Rings (Distribution + Archive) -> BackgroundUploadAgent & DistributionGateway/Conflation.
@@ -69,6 +137,7 @@ public:
             life == md::control::PlatformLifecycleState::Stopped) [[unlikely]] {
             return;
         }
+        (void)poll_recovery_updates();
         const std::uint64_t prev_expected = arbitrator_.next_expected_seq();
         const auto arb_res = arbitrator_.on_packet(env.header.venue_seq, line_flag);
         if (arb_res == md::hotpath::ArbResult::DuplicateDiscarded) [[unlikely]] {
@@ -112,12 +181,40 @@ public:
         process_on_partition(pid, env, now_ns);
     }
 
-    // Called when out-of-band TCP replay / snapshot+delta finishes reconciling an instrument.
+    // Replay workers enqueue updates here; only the feed owner applies them to partitions.
     void on_recovery_reconciled(md::hotpath::CanonicalEnvelope recovered_snapshot,
                                 std::uint64_t now_ns) noexcept {
-        recovery_tracker_.clear_stale(recovered_snapshot.header.instrument_id);
-        recovered_snapshot.header.flags |= md::hotpath::kFlagRecovered;
-        route_and_process(recovered_snapshot, now_ns);
+        const auto instrument_id = recovered_snapshot.header.instrument_id;
+        if (!recovery_tracker_.try_mark_recovery_pending(instrument_id)) return;
+        if (!recovery_updates_.try_push(RecoveryUpdate{recovered_snapshot, now_ns})) {
+            recovery_update_drops_.fetch_add(1, std::memory_order_relaxed);
+            recovery_tracker_.cancel_recovery_pending(instrument_id);
+        }
+    }
+
+    [[nodiscard]] std::size_t poll_recovery_updates() noexcept {
+        std::size_t count = 0;
+        RecoveryUpdate update{};
+        while (recovery_updates_.try_pop(update)) {
+            const auto instrument_id = update.snapshot.header.instrument_id;
+            if (!recovery_tracker_.clear_stale(
+                    instrument_id, update.snapshot.header.venue_seq)) {
+                recovery_update_rejects_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            update.snapshot.header.flags |= md::hotpath::kFlagRecovered;
+            route_and_process(update.snapshot, update.now_ns);
+            ++count;
+        }
+        return count;
+    }
+
+    [[nodiscard]] std::uint64_t recovery_update_drops() const noexcept {
+        return recovery_update_drops_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t recovery_update_rejects() const noexcept {
+        return recovery_update_rejects_.load(std::memory_order_relaxed);
     }
 
     // Drain distribution ring for M2M unconflated consumers + feed edge conflation for human UI.
@@ -184,6 +281,14 @@ public:
         return partitions_[partition_idx].fanout_metrics();
     }
 
+    [[nodiscard]] std::uint64_t lvc_insert_failures() const noexcept {
+        std::uint64_t total = 0;
+        for (const auto& partition : partitions_) {
+            total += partition.lvc_insert_failures();
+        }
+        return total;
+    }
+
     [[nodiscard]] std::size_t resolve_partition_for(std::uint64_t instrument_id,
                                                     std::uint64_t venue_seq) const noexcept {
         return router_.resolve_partition(instrument_id, venue_seq);
@@ -214,6 +319,7 @@ public:
                                           M2MEmitFn&& m2m_emit,
                                           ConflatedEmitFn&& conflated_emit) noexcept {
         control_.set_lifecycle(md::control::PlatformLifecycleState::Draining);
+        (void)poll_recovery_updates();
         DrainReport report{};
 
         for (std::size_t p = 0; p < kTotalPartitions; ++p) {
@@ -287,7 +393,7 @@ private:
             const double a = archive_rings_[i].fill_ratio();
             if (d > max_dist) max_dist = d;
             if (a > max_arch) max_arch = a;
-            const auto& st = archive_agents_[i].telemetry();
+            const auto st = archive_agents_[i].telemetry();
             agg_arch.events_consumed += st.events_consumed;
             agg_arch.segments_flushed += st.segments_flushed;
             agg_arch.bytes_uploaded += st.bytes_uploaded;
@@ -366,6 +472,9 @@ private:
     md::recovery::IReplayClient& replay_client_;
     md::hotpath::ABArbitrator arbitrator_{1};
     md::recovery::InstrumentRecoveryTracker<MaxInstruments> recovery_tracker_{};
+    RecoveryUpdateQueue<64> recovery_updates_{};
+    std::atomic<std::uint64_t> recovery_update_drops_{0};
+    std::atomic<std::uint64_t> recovery_update_rejects_{0};
     md::hotpath::SymbolRateHeatmap<MaxInstruments> heatmap_{};
     md::hotpath::HotSymbolRouter<64> router_;
     md::hotpath::AlertCounters alerts_{};

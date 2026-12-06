@@ -46,13 +46,13 @@ public:
     void wait_ns(std::uint64_t) noexcept override {}
 };
 
-class NoopS3Transport final : public md::archive::IS3Transport {
+class UnavailableS3Transport final : public md::archive::IS3Transport {
 public:
     md::archive::PutObjectStatus put_object(const char*,
                                             const char*,
                                             const std::byte*,
                                             std::size_t) noexcept override {
-        return md::archive::PutObjectStatus::Ok;
+        return md::archive::PutObjectStatus::PermanentError;
     }
 };
 
@@ -353,7 +353,11 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    NoopS3Transport s3_transport;
+    // The binary has no S3 SDK dependency; fail archival explicitly instead of claiming success.
+    UnavailableS3Transport s3_transport;
+    if (log_lvl <= LogLevel::Warn) {
+        std::cerr << "[WARN] S3 transport is unavailable; archival uploads will fail\n";
+    }
     StdoutBackoff backoff;
     md::archive::S3ObjectSink sink(s3_transport, backoff, cfg.s3_config);
     LoggingReplayClient replay_client;
@@ -502,6 +506,9 @@ int main(int argc, char** argv) {
 
     if (!oneshot) {
         while (g_signal_count.load(std::memory_order_acquire) == 0) {
+            (void)platform->poll_recovery_updates();
+            unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
+                                   std::memory_order_release);
             if (cfg.feed_port > 0) {
                 if (udp_rx->wait_readable(100)) {
                     const auto now_ns = static_cast<std::uint64_t>(
@@ -514,7 +521,7 @@ int main(int argc, char** argv) {
                         platform->poll_distribution(
                             p, now_ns, [](const md::hotpath::CanonicalEnvelope&) noexcept {});
                     }
-                    unrecovered_gaps.store(platform->telemetry().sequence_gaps,
+                    unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
                                            std::memory_order_release);
                 }
             } else if (g_sig_pipe[0] >= 0) {
@@ -535,7 +542,10 @@ int main(int argc, char** argv) {
 
     udp_rx->request_stop();
     const auto drain = platform->graceful_shutdown_drain(
-        cfg.force_exit_timeout_ms * 1'000'000ULL,
+        static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count()),
         [](const md::hotpath::CanonicalEnvelope&) noexcept {},
         [](const md::hotpath::CanonicalEnvelope&) noexcept {});
     http_srv.stop();
@@ -545,5 +555,5 @@ int main(int argc, char** argv) {
               << " archival_flushed=" << (drain.all_archival_flushed ? "true" : "false")
               << " packets_received=" << ingestor->stats().packets_received
               << " parse_errors=" << ingestor->stats().parse_errors << "\n";
-    return 0;
+    return (drain.all_rings_empty && drain.all_archival_flushed) ? 0 : 5;
 }

@@ -36,7 +36,7 @@ enum MsgFlags : std::uint8_t {
     kFlagStale = 1 << 3,
 };
 
-// Fixed 40-byte canonical header, naturally aligned, trivially copyable for zero-copy IPC/rings.
+// Fixed 48-byte canonical header, naturally aligned, trivially copyable for zero-copy IPC/rings.
 struct alignas(8) CanonicalHeader {
     std::uint16_t magic{kCanonicalMagic};
     std::uint8_t schema_version{kSchemaVersionV1};
@@ -346,43 +346,76 @@ private:
 // with per-slot seqlocks so off-hot-path readers can take consistent snapshots without blocking.
 template <std::size_t MaxInstruments, std::size_t DepthLevels = 5>
 class LatestValueCache {
+    template <typename T>
+    class AtomicSnapshot {
+        static_assert(std::is_trivially_copyable_v<T>);
+        static constexpr std::size_t kWordCount = (sizeof(T) + sizeof(std::uint64_t) - 1) /
+                                                  sizeof(std::uint64_t);
+        static constexpr std::size_t kStorageBytes = kWordCount * sizeof(std::uint64_t);
+
+    public:
+        void store(const T& value) noexcept {
+            std::array<std::byte, kStorageBytes> bytes{};
+            std::memcpy(bytes.data(), &value, sizeof(T));
+            for (std::size_t i = 0; i < kWordCount; ++i) {
+                std::uint64_t word = 0;
+                std::memcpy(&word, bytes.data() + i * sizeof(word), sizeof(word));
+                words_[i].store(word, std::memory_order_seq_cst);
+            }
+        }
+
+        [[nodiscard]] T load() const noexcept {
+            std::array<std::byte, kStorageBytes> bytes{};
+            for (std::size_t i = 0; i < kWordCount; ++i) {
+                const std::uint64_t word = words_[i].load(std::memory_order_seq_cst);
+                std::memcpy(bytes.data() + i * sizeof(word), &word, sizeof(word));
+            }
+            T value{};
+            std::memcpy(&value, bytes.data(), sizeof(T));
+            return value;
+        }
+
+    private:
+        std::array<std::atomic<std::uint64_t>, kWordCount> words_{};
+    };
+
 public:
     struct Slot {
         std::atomic<std::uint64_t> seq_lock{0};
-        std::uint64_t instrument_id{0};
-        CanonicalEnvelope latest{};
-        OrderBookL2<DepthLevels> book{};
-        bool occupied{false};
+        std::atomic<std::uint64_t> instrument_id{0};
+        AtomicSnapshot<CanonicalEnvelope> latest{};
+        AtomicSnapshot<OrderBookL2<DepthLevels>> book{};
+        OrderBookL2<DepthLevels> writer_book{};
+        std::atomic<bool> occupied{false};
     };
 
-    void upsert(const CanonicalEnvelope& env) noexcept {
+    bool upsert(const CanonicalEnvelope& env) noexcept {
         const auto idx = env.header.instrument_id % MaxInstruments;
         // Linear probing within bounded pre-allocated array.
         for (std::size_t i = 0; i < MaxInstruments; ++i) {
             auto& slot = slots_[(idx + i) % MaxInstruments];
-            if (!slot.occupied || slot.instrument_id == env.header.instrument_id) {
+            if (!slot.occupied.load(std::memory_order_acquire) ||
+                slot.instrument_id.load(std::memory_order_relaxed) == env.header.instrument_id) {
                 const auto seq = slot.seq_lock.load(std::memory_order_relaxed);
-                slot.seq_lock.store(seq + 1, std::memory_order_release);  // Odd: write in progress.
+                slot.seq_lock.store(seq + 1, std::memory_order_seq_cst);  // Odd: write in progress.
 
-                slot.instrument_id = env.header.instrument_id;
-                slot.latest = env;
-                update_book(slot.book, env);
-                slot.occupied = true;
+                slot.instrument_id.store(env.header.instrument_id, std::memory_order_relaxed);
+                slot.latest.store(env);
+                update_book(slot.writer_book, env);
+                slot.book.store(slot.writer_book);
+                slot.occupied.store(true, std::memory_order_relaxed);
 
-                slot.seq_lock.store(seq + 2, std::memory_order_release);  // Even: consistent.
-                return;
+                slot.seq_lock.store(seq + 2, std::memory_order_seq_cst);  // Even: consistent.
+                return true;
             }
         }
+        return false;
     }
 
     [[nodiscard]] const CanonicalEnvelope* get(std::uint64_t instrument_id) const noexcept {
-        const auto idx = instrument_id % MaxInstruments;
-        for (std::size_t i = 0; i < MaxInstruments; ++i) {
-            const auto& slot = slots_[(idx + i) % MaxInstruments];
-            if (!slot.occupied) return nullptr;
-            if (slot.instrument_id == instrument_id) return &slot.latest;
-        }
-        return nullptr;
+        thread_local CanonicalEnvelope snapshot{};
+        OrderBookL2<DepthLevels> book{};
+        return try_read_snapshot(instrument_id, snapshot, book) ? &snapshot : nullptr;
     }
 
     // Wait-free / optimistic-read snapshot for off-hot-path query readers.
@@ -393,15 +426,16 @@ public:
         const auto idx = instrument_id % MaxInstruments;
         for (std::size_t i = 0; i < MaxInstruments; ++i) {
             const auto& slot = slots_[(idx + i) % MaxInstruments];
-            if (!slot.occupied) return false;
-            if (slot.instrument_id == instrument_id) {
+            if (!slot.occupied.load(std::memory_order_acquire)) return false;
+            if (slot.instrument_id.load(std::memory_order_relaxed) == instrument_id) {
                 for (int attempt = 0; attempt < 4; ++attempt) {
-                    const auto s1 = slot.seq_lock.load(std::memory_order_acquire);
+                    const auto s1 = slot.seq_lock.load(std::memory_order_seq_cst);
                     if ((s1 & 1ULL) != 0ULL) continue;
-                    out_env = slot.latest;
-                    out_book = slot.book;
-                    std::atomic_thread_fence(std::memory_order_acquire);
-                    const auto s2 = slot.seq_lock.load(std::memory_order_acquire);
+                    const auto instrument = slot.instrument_id.load(std::memory_order_relaxed);
+                    out_env = slot.latest.load();
+                    out_book = slot.book.load();
+                    const auto s2 = slot.seq_lock.load(std::memory_order_seq_cst);
+                    if (instrument != instrument_id) return false;
                     if (s1 == s2) return true;
                 }
                 return false;
@@ -432,22 +466,26 @@ class LatencyHistogram {
 public:
     // Buckets: <1us, <5us, <10us, <50us, <100us, <500us, >=500us
     void record(std::uint64_t latency_ns) noexcept {
-        ++count_;
-        if (latency_ns < 1'000) ++buckets_[0];
-        else if (latency_ns < 5'000) ++buckets_[1];
-        else if (latency_ns < 10'000) ++buckets_[2];
-        else if (latency_ns < 50'000) ++buckets_[3];
-        else if (latency_ns < 100'000) ++buckets_[4];
-        else if (latency_ns < 500'000) ++buckets_[5];
-        else ++buckets_[6];
+        count_.fetch_add(1, std::memory_order_relaxed);
+        if (latency_ns < 1'000) buckets_[0].fetch_add(1, std::memory_order_relaxed);
+        else if (latency_ns < 5'000) buckets_[1].fetch_add(1, std::memory_order_relaxed);
+        else if (latency_ns < 10'000) buckets_[2].fetch_add(1, std::memory_order_relaxed);
+        else if (latency_ns < 50'000) buckets_[3].fetch_add(1, std::memory_order_relaxed);
+        else if (latency_ns < 100'000) buckets_[4].fetch_add(1, std::memory_order_relaxed);
+        else if (latency_ns < 500'000) buckets_[5].fetch_add(1, std::memory_order_relaxed);
+        else buckets_[6].fetch_add(1, std::memory_order_relaxed);
     }
 
-    [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
-    [[nodiscard]] std::uint64_t bucket(std::size_t i) const noexcept { return buckets_[i]; }
+    [[nodiscard]] std::uint64_t count() const noexcept {
+        return count_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t bucket(std::size_t i) const noexcept {
+        return buckets_[i].load(std::memory_order_relaxed);
+    }
 
 private:
-    std::uint64_t count_{0};
-    std::array<std::uint64_t, 7> buckets_{};
+    std::atomic<std::uint64_t> count_{0};
+    std::array<std::atomic<std::uint64_t>, 7> buckets_{};
 };
 
 struct PartitionFanoutMetrics {
@@ -472,7 +510,9 @@ public:
     // Single-writer hot-path step: never drops inside Ticker Plant; returns false only if edge ring is full.
     bool process(CanonicalEnvelope env, std::uint64_t now_ns) noexcept {
         env.header.partition_seq = ++partition_seq_;
-        lvc_.upsert(env);
+        if (!lvc_.upsert(env)) {
+            lvc_insert_failures_.fetch_add(1, std::memory_order_relaxed);
+        }
         ++metrics_.events_processed;
 
         if (now_ns >= env.header.ingest_ts_ns) {
@@ -512,6 +552,9 @@ public:
     [[nodiscard]] std::uint64_t partition_seq() const noexcept { return partition_seq_; }
     [[nodiscard]] const LatencyHistogram& latency_histogram() const noexcept { return latency_hist_; }
     [[nodiscard]] const PartitionFanoutMetrics& fanout_metrics() const noexcept { return metrics_; }
+    [[nodiscard]] std::uint64_t lvc_insert_failures() const noexcept {
+        return lvc_insert_failures_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] std::size_t partition_id() const noexcept { return partition_id_; }
 
 private:
@@ -520,6 +563,7 @@ private:
     LatestValueCache<MaxInstruments, DepthLevels> lvc_{};
     LatencyHistogram latency_hist_{};
     PartitionFanoutMetrics metrics_{};
+    std::atomic<std::uint64_t> lvc_insert_failures_{0};
     SpscRingBuffer<CanonicalEnvelope, RingCap>& dist_ring_;
     SpscRingBuffer<CanonicalEnvelope, RingCap>& archive_ring_;
 };

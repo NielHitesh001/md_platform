@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <thread>
 #include <unistd.h>
 
@@ -136,7 +137,12 @@ private:
     static void write_all(int fd, const char* data, std::size_t len) noexcept {
         std::size_t off = 0;
         while (off < len) {
-            const ssize_t n = ::send(fd, data + off, len - off, 0);
+#if defined(MSG_NOSIGNAL)
+            constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+            constexpr int kSendFlags = 0;
+#endif
+            const ssize_t n = ::send(fd, data + off, len - off, kSendFlags);
             if (n <= 0) break;
             off += static_cast<std::size_t>(n);
         }
@@ -198,6 +204,15 @@ private:
                 if (cfl >= 0 && (cfl & O_NONBLOCK) != 0) {
                     (void)::fcntl(client_fd, F_SETFL, cfl & ~O_NONBLOCK);
                 }
+#if defined(SO_NOSIGPIPE)
+                int no_sigpipe = 1;
+                (void)::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
+                constexpr timeval kClientTimeout{1, 0};
+                (void)::setsockopt(
+                    client_fd, SOL_SOCKET, SO_RCVTIMEO, &kClientTimeout, sizeof(kClientTimeout));
+                (void)::setsockopt(
+                    client_fd, SOL_SOCKET, SO_SNDTIMEO, &kClientTimeout, sizeof(kClientTimeout));
                 handle_client(
                     client_fd, platform, ingest_stats, feed_connected, unrecovered_gaps, venue_id);
                 ::close(client_fd);

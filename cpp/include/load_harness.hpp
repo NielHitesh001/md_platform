@@ -104,6 +104,7 @@ public:
                 env.header.instrument_id = pending_recovery_inst;
                 env.header.venue_seq = pending_recovery_seq;
                 platform_.on_recovery_reconciled(env, sim_ns + 15);
+                (void)platform_.poll_recovery_updates();
                 ++report.recoveries_reconciled;
             }
 

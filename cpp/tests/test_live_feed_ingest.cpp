@@ -185,8 +185,14 @@ void test_recorded_feed_packet_loss_and_recovery() {
     rec_env.header.msg_type = MsgType::EquityL3;
     rec_env.header.asset_class = AssetClass::Equity;
     rec_env.header.instrument_id = 88;
+    rec_env.header.venue_seq = 2;
+    platform->on_recovery_reconciled(rec_env, 5'001'000);
+    assert(platform->poll_recovery_updates() == 0);
+    assert(platform->recovery_tracker().is_stale(88));
+
     rec_env.header.venue_seq = 5;
     platform->on_recovery_reconciled(rec_env, 5'001'000);
+    assert(platform->poll_recovery_updates() == 1);
     assert(!platform->recovery_tracker().is_stale(88));
 
     std::vector<CanonicalEnvelope> m2m;
@@ -423,6 +429,7 @@ void test_sustained_udp_loopback_with_replay_recovery() {
         ++sent_count;
         if ((sent_count % 32) == 0) {
             (void)ingestor.poll_moldudp64_batch(64, itch, sent_count * 1000);
+            (void)platform->poll_recovery_updates();
             for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
                 platform->poll_distribution(p, sent_count * 1000, [](const CanonicalEnvelope&) {});
             }
@@ -433,6 +440,7 @@ void test_sustained_udp_loopback_with_replay_recovery() {
     // Drain remaining UDP packets.
     for (int tries = 0; tries < 200 && ingestor.stats().packets_received < sent_count; ++tries) {
         (void)ingestor.poll_moldudp64_batch(64, itch, 900'000'000ULL);
+        (void)platform->poll_recovery_updates();
         for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
             platform->poll_distribution(p, 900'000'000ULL, [](const CanonicalEnvelope&) {});
         }
@@ -441,6 +449,7 @@ void test_sustained_udp_loopback_with_replay_recovery() {
 
     // Wait briefly for replay server to process all retransmission requests.
     for (int tries = 0; tries < 100; ++tries) {
+        (void)platform->poll_recovery_updates();
         bool any_stale = false;
         for (std::uint16_t loc = 1; loc <= 10; ++loc) {
             if (platform->recovery_tracker().is_stale(loc)) any_stale = true;

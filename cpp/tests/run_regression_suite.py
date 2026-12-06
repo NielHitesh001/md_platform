@@ -76,7 +76,9 @@ def parse_metrics(outputs: list[str]) -> dict[str, dict[str, float | int]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run C++20 latency & correctness regression suite.")
+    parser = argparse.ArgumentParser(
+        description="Run C++20 latency & correctness regression suite."
+    )
     parser.add_argument("--cxx", default=os.environ.get("CXX", "c++"), help="C++ compiler")
     parser.add_argument(
         "--baselines",
@@ -138,7 +140,10 @@ def main() -> int:
 
     print("\n=== Performance Regression Comparison ===")
     print(f"Allowed latency regression: +{max_reg_pct:.1f}%")
-    print(f"{'Benchmark':<18} {'Ref ns/msg':>11} {'Cur ns/msg':>11} {'Delta %':>9} {'Cur msgs/s':>13} {'Status':>8}")
+    print(
+        f"{'Benchmark':<18} {'Ref ns/msg':>11} {'Cur ns/msg':>11} "
+        f"{'Delta %':>9} {'Cur msgs/s':>13} {'Status':>8}"
+    )
     print("-" * 76)
 
     failed = False
@@ -157,7 +162,8 @@ def main() -> int:
             failed = True
         status = "OK" if ok else "REGRESS"
         print(
-            f"{name:<18} {ref_ns:11.4f} {cur_ns:11.4f} {delta_pct:+8.2f}% {cur_tps:13,d} {status:>8}"
+            f"{name:<18} {ref_ns:11.4f} {cur_ns:11.4f} "
+            f"{delta_pct:+8.2f}% {cur_tps:13,d} {status:>8}"
         )
 
     if failed:

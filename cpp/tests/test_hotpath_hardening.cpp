@@ -1,7 +1,9 @@
 #include "marketdata_pipeline.hpp"
 
 #include <cassert>
+#include <atomic>
 #include <iostream>
+#include <thread>
 
 using namespace md::hotpath;
 using namespace md::archive;
@@ -104,6 +106,69 @@ void test_l2_l3_book_and_waitfree_snapshot() {
     assert(snap_book.asks[1].size == 30);
 }
 
+void test_concurrent_lvc_snapshot_is_race_free_and_consistent() {
+    LatestValueCache<16, 5> cache;
+    cache.upsert(make_l3(7, 1, 1'000, 1, 0, 0, 1'000));
+    std::atomic<bool> done{false};
+    std::thread reader([&]() {
+        while (!done.load(std::memory_order_acquire)) {
+            CanonicalEnvelope env{};
+            OrderBookL2<5> book{};
+            if (cache.try_read_snapshot(7, env, book)) {
+                const auto payload = env.get_payload<EquityL3Payload>();
+                assert(payload.order_id == env.header.venue_seq);
+                assert(payload.price_ns == static_cast<std::int64_t>(env.header.venue_seq * 1'000));
+            }
+        }
+    });
+    for (std::uint64_t seq = 2; seq <= 20'000; ++seq) {
+        cache.upsert(make_l3(
+            7, seq, static_cast<std::int64_t>(seq * 1'000), 1, 0, 1, seq * 1'000));
+    }
+    done.store(true, std::memory_order_release);
+    reader.join();
+}
+
+void test_lvc_capacity_overflow_is_reported() {
+    LatestValueCache<2, 5> cache;
+    assert(cache.upsert(make_l3(1, 1, 1'000, 1, 0, 0, 1'000)));
+    assert(cache.upsert(make_l3(2, 2, 2'000, 1, 0, 0, 2'000)));
+    assert(!cache.upsert(make_l3(3, 3, 3'000, 1, 0, 0, 3'000)));
+}
+
+void test_recovery_mailbox_multiple_producers_and_wraparound() {
+    constexpr std::size_t kProducers = 2;
+    constexpr std::size_t kUpdatesPerProducer = 500;
+    constexpr std::size_t kTotal = kProducers * kUpdatesPerProducer;
+    RecoveryUpdateQueue<64> queue;
+    std::array<bool, kTotal + 1> seen{};
+    std::array<std::thread, kProducers> producers{};
+    for (std::size_t producer = 0; producer < kProducers; ++producer) {
+        producers[producer] = std::thread([producer, &queue]() {
+            for (std::size_t i = 0; i < kUpdatesPerProducer; ++i) {
+                RecoveryUpdate update{};
+                update.snapshot.header.venue_seq =
+                    static_cast<std::uint64_t>(producer * kUpdatesPerProducer + i + 1);
+                while (!queue.try_push(update)) std::this_thread::yield();
+            }
+        });
+    }
+    std::size_t received = 0;
+    while (received < kTotal) {
+        RecoveryUpdate update{};
+        if (!queue.try_pop(update)) {
+            std::this_thread::yield();
+            continue;
+        }
+        const auto seq = static_cast<std::size_t>(update.snapshot.header.venue_seq);
+        assert(seq > 0 && seq <= kTotal && !seen[seq]);
+        seen[seq] = true;
+        ++received;
+    }
+    for (auto& producer : producers) producer.join();
+    for (std::size_t seq = 1; seq <= kTotal; ++seq) assert(seen[seq]);
+}
+
 void test_multi_fast_lane_and_edge_backpressure() {
     MockSink sink;
     MockReplay replay;
@@ -160,6 +225,9 @@ void test_multi_fast_lane_and_edge_backpressure() {
 int main() {
     test_numa_pinning_topology();
     test_l2_l3_book_and_waitfree_snapshot();
+    test_concurrent_lvc_snapshot_is_race_free_and_consistent();
+    test_lvc_capacity_overflow_is_reported();
+    test_recovery_mailbox_multiple_producers_and_wraparound();
     test_multi_fast_lane_and_edge_backpressure();
     std::cout << "All C++20 hot-path hardening checks passed!\n";
     return 0;

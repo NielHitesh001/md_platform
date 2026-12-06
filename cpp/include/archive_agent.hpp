@@ -82,7 +82,7 @@ public:
         md::hotpath::CanonicalEnvelope env{};
         while (segment_count_ < MaxSegmentEvents && ring_.try_pop(env)) {
             segment_buf_[segment_count_++] = env;
-            ++telemetry_.events_consumed;
+            events_consumed_.fetch_add(1, std::memory_order_relaxed);
         }
 
         if (segment_count_ == 0) return;
@@ -99,7 +99,7 @@ public:
 
         if (!iops_limiter_.try_consume(1, now_ns) ||
             !bw_limiter_.try_consume(raw_bytes, now_ns)) {
-            ++telemetry_.rate_limit_deferrals;
+            rate_limit_deferrals_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
 
@@ -109,16 +109,24 @@ public:
             raw_bytes);
         if (ok) {
             ++next_segment_id_;
-            ++telemetry_.segments_flushed;
-            telemetry_.bytes_uploaded += raw_bytes;
+            segments_flushed_.fetch_add(1, std::memory_order_relaxed);
+            bytes_uploaded_.fetch_add(raw_bytes, std::memory_order_relaxed);
             segment_count_ = 0;
             return true;
         }
-        ++telemetry_.upload_failures;
+        upload_failures_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 
-    [[nodiscard]] const ArchiveTelemetry& telemetry() const noexcept { return telemetry_; }
+    [[nodiscard]] ArchiveTelemetry telemetry() const noexcept {
+        return ArchiveTelemetry{
+            .events_consumed = events_consumed_.load(std::memory_order_relaxed),
+            .segments_flushed = segments_flushed_.load(std::memory_order_relaxed),
+            .bytes_uploaded = bytes_uploaded_.load(std::memory_order_relaxed),
+            .upload_failures = upload_failures_.load(std::memory_order_relaxed),
+            .rate_limit_deferrals = rate_limit_deferrals_.load(std::memory_order_relaxed),
+        };
+    }
     [[nodiscard]] double ring_fill_ratio() const noexcept { return ring_.fill_ratio(); }
     [[nodiscard]] std::size_t buffered_events() const noexcept { return segment_count_; }
 
@@ -130,7 +138,11 @@ private:
     std::array<md::hotpath::CanonicalEnvelope, MaxSegmentEvents> segment_buf_{};
     std::size_t segment_count_{0};
     std::uint64_t next_segment_id_{1};
-    ArchiveTelemetry telemetry_{};
+    std::atomic<std::uint64_t> events_consumed_{0};
+    std::atomic<std::uint64_t> segments_flushed_{0};
+    std::atomic<std::uint64_t> bytes_uploaded_{0};
+    std::atomic<std::uint64_t> upload_failures_{0};
+    std::atomic<std::uint64_t> rate_limit_deferrals_{0};
 };
 
 }  // namespace md::archive

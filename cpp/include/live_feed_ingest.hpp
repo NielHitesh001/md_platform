@@ -28,17 +28,17 @@ struct DatagramPacket {
 };
 
 struct IngestStats {
-    std::uint64_t datagrams_received{0};
-    std::uint64_t packets_received{0};
-    std::uint64_t bytes_received{0};
-    std::uint64_t envelopes_forwarded{0};
-    std::uint64_t empty_polls{0};
-    std::uint64_t packets_dropped_sim{0};
-    std::uint64_t packets_dropped_os{0};
-    std::uint64_t parse_errors{0};
-    std::uint64_t heartbeats_received{0};
-    std::uint64_t end_of_session_received{0};
-    std::uint64_t recv_errors{0};
+    std::atomic<std::uint64_t> datagrams_received{0};
+    std::atomic<std::uint64_t> packets_received{0};
+    std::atomic<std::uint64_t> bytes_received{0};
+    std::atomic<std::uint64_t> envelopes_forwarded{0};
+    std::atomic<std::uint64_t> empty_polls{0};
+    std::atomic<std::uint64_t> packets_dropped_sim{0};
+    std::atomic<std::uint64_t> packets_dropped_os{0};
+    std::atomic<std::uint64_t> parse_errors{0};
+    std::atomic<std::uint64_t> heartbeats_received{0};
+    std::atomic<std::uint64_t> end_of_session_received{0};
+    std::atomic<std::uint64_t> recv_errors{0};
 };
 
 // Cold/capture-boundary interface separating raw network/file I/O from the frozen hot path.

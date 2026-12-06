@@ -82,6 +82,7 @@ int main() {
 
     // 4. Out-of-band recovery completes -> clears stale and emits kFlagRecovered
     platform.on_recovery_reconciled(make_eq_tick(42, 4, 102'500'000'000LL, 1'007'000), 1'008'000);
+    assert(platform.poll_recovery_updates() == 1);
     assert(!platform.recovery_tracker().is_stale(42));
 
     // 5. Additional tick triggers hot-symbol migration (rate > threshold 3)
