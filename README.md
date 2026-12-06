@@ -1,4 +1,46 @@
-# marketdata
+# md_platform (`md_runtime` + `marketdata`)
+
+Ultra-low-latency C++20 market data collection, normalization, recovery, and distribution platform (`md_platform` / `md_runtime` **v1.0.0**, Contract **v1.0**, Wire **v1**), paired with a point-in-time-safe Python `marketdata` analytical store.
+
+---
+
+## C++20 Real-Time Platform (`cpp/`)
+
+### Key Capabilities
+- **Multi-Venue Ingestion**: Header-only adapters for NASDAQ ITCH 5.0 (`itch_adapter.hpp`), CME MDP 3.0 (`mdp_adapter.hpp`), OPRA (`opra_adapter.hpp`), and LSE MITCH (`lse_mitch_adapter.hpp`), plus hardened MoldUDP64/UDP live & recorded-feed ingestion (`live_feed_ingest.hpp`).
+- **Deterministic Hot Path**: Lock-free SPSC rings, cache-line-aligned `CanonicalEnvelope` (128B), hot-symbol fast-lane isolation (`hot_symbol_isolation.hpp`), and zero hot-path heap allocations.
+- **Gap Detection & Recovery**: Sequence gap detection, `kFlagStale` marking, replay requests (`IReplayClient`), and reconciliation (`recovery_engine.hpp`).
+- **Production Runtime (`md_runtime`)**: Strict `key = value` configuration & safety validation (CPU pinning, NUMA alignment, contract version), embedded `/healthz`, `/readyz`, and Prometheus `/metrics` HTTP server (`runtime_http_server.hpp`), and `SIGTERM`/`SIGINT` graceful drain.
+- **Distribution & Archival**: Shared-memory IPC transport (`shm_ipc_transport.hpp`), conflation (`conflation_engine.hpp`), entitlements (`entitlements_gateway.hpp`), and rate-limited S3 object sink (`s3_object_sink.hpp`).
+
+### Quick Start (Build, Test, Run, Package)
+
+```bash
+# 1. Build md_runtime (Release, C++20)
+mkdir -p build
+c++ -std=c++20 -O3 -Wall -Wextra -Werror -Icpp/include \
+    cpp/src/md_runtime_main.cpp -o build/md_runtime
+
+# 2. Verify version & run with sample production config
+./build/md_runtime --version
+./build/md_runtime --config cpp/config/venue_equities.conf
+
+# 3. Run the full C++20 regression & performance baseline suite (18/18 suites)
+python3 cpp/tests/run_regression_suite.py
+
+# 4. Build the reproducible release tarball (md_platform-1.0.0-contract-v1.0.tar.gz)
+python3 cpp/scripts/package_release.py --out-dir build/release
+```
+
+### Documentation & Validation
+- **Operational Runbook**: [`cpp/docs/DEPLOYMENT_RUNTIME.md`](cpp/docs/DEPLOYMENT_RUNTIME.md)
+- **Frozen Interface Contracts (v1.0)**: [`cpp/docs/INTERFACE_CONTRACTS.md`](cpp/docs/INTERFACE_CONTRACTS.md)
+- **Architecture Decision Records**: [`cpp/docs/ADR_HOTPATH_INVARIANTS.md`](cpp/docs/ADR_HOTPATH_INVARIANTS.md), [`cpp/docs/ADR_MILESTONE_A_RUNTIME.md`](cpp/docs/ADR_MILESTONE_A_RUNTIME.md)
+- **Milestone A Report & Drill**: [`IMPLEMENTATION_REPORT.md`](IMPLEMENTATION_REPORT.md), [`validation/DRILL_REPORT.md`](validation/DRILL_REPORT.md), [`CHANGELOG.md`](CHANGELOG.md)
+
+---
+
+## Python Analytical Store (`marketdata`)
 
 A local, single-machine, point-in-time-safe market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic.
 
