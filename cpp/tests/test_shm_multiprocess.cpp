@@ -101,7 +101,7 @@ void test_multiprocess_shm_ipc() {
 
     for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
         platform->poll_distribution(p, 2'000'000, [&](const CanonicalEnvelope& env) {
-            bus.publish_unconflated(env);
+            bus.publish_unconflated(env, 1);
         });
     }
     assert(bus.metrics().unconflated_published == kCount);

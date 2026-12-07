@@ -47,8 +47,12 @@ class EntitlementsCache {
 public:
     // Control-plane update (single writer): clones active table, applies rule, swaps index.
     bool upsert_rule(const EntitlementRule& rule) noexcept {
+        if (!valid_rule(rule)) return false;
         const auto active = active_idx_.load(std::memory_order_relaxed);
         const auto next = static_cast<std::uint8_t>(1U - active);
+        while (readers_[next].load(std::memory_order_acquire) != 0) {
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+        }
         tables_[next] = tables_[active];
 
         const auto h = hash_key(rule.key) % TableSize;
@@ -66,15 +70,39 @@ public:
 
     // Hot-path / subscription-path wait-free lookup.
     [[nodiscard]] EntitlementRule lookup(const EntitlementKey& key) const noexcept {
-        const auto active = active_idx_.load(std::memory_order_acquire);
-        const auto& table = tables_[active];
-        const auto h = hash_key(key) % TableSize;
-        for (std::size_t i = 0; i < TableSize; ++i) {
-            const auto& slot = table[(h + i) % TableSize];
-            if (!slot.occupied) break;
-            if (slot.key == key) return slot;
+        for (;;) {
+            const auto active = active_idx_.load(std::memory_order_acquire);
+            readers_[active].fetch_add(1, std::memory_order_acquire);
+            if (active != active_idx_.load(std::memory_order_acquire)) {
+                readers_[active].fetch_sub(1, std::memory_order_release);
+                continue;
+            }
+            const auto& table = tables_[active];
+            const auto h = hash_key(key) % TableSize;
+            EntitlementRule result{.key = key, .mode = DeliveryMode::Denied,
+                                   .max_depth = DepthLevel::None};
+            for (std::size_t i = 0; i < TableSize; ++i) {
+                const auto& slot = table[(h + i) % TableSize];
+                if (!slot.occupied) break;
+                if (slot.key == key) {
+                    result = slot;
+                    break;
+                }
+            }
+            readers_[active].fetch_sub(1, std::memory_order_release);
+            return result;
         }
-        return EntitlementRule{.key = key, .mode = DeliveryMode::Denied, .max_depth = DepthLevel::None};
+    }
+
+    [[nodiscard]] static bool valid_rule(const EntitlementRule& rule) noexcept {
+        const auto mode = static_cast<std::uint8_t>(rule.mode);
+        const auto depth = static_cast<std::uint8_t>(rule.max_depth);
+        const auto asset = static_cast<std::uint8_t>(rule.key.asset_class);
+        return mode <= static_cast<std::uint8_t>(DeliveryMode::UnconflatedRealTime) &&
+               depth <= static_cast<std::uint8_t>(DepthLevel::L3) &&
+               (asset == static_cast<std::uint8_t>(md::hotpath::AssetClass::Equity) ||
+                asset == static_cast<std::uint8_t>(md::hotpath::AssetClass::Option) ||
+                asset == static_cast<std::uint8_t>(md::hotpath::AssetClass::FixedIncome));
     }
 
 private:
@@ -88,6 +116,7 @@ private:
 
     std::array<std::array<EntitlementRule, TableSize>, 2> tables_{};
     std::atomic<std::uint8_t> active_idx_{0};
+    mutable std::array<std::atomic<std::uint32_t>, 2> readers_{};
 };
 
 // Distribution Gateway Skeleton sitting in front of the real-time fan-out bus.
@@ -128,6 +157,8 @@ public:
     [[nodiscard]] std::uint64_t denied_subscriptions() const noexcept {
         return denied_subscriptions_;
     }
+
+    [[nodiscard]] const EntitlementsCache<TableSize>& cache() const noexcept { return cache_; }
 
 private:
     const EntitlementsCache<TableSize>& cache_;

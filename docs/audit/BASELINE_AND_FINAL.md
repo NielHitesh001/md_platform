@@ -30,6 +30,12 @@ Daily CSV and Tiingo bars default `ingested_at` to 23:59:59.999999 UTC on the ba
 
 Live UDP receive stamps now use the local `steady_clock` nanosecond domain instead of a synthetic incrementing counter, and distribution latency samples use a timestamp taken after ingestion. The runtime records only end-to-end local receive-to-distribution latency: intermediate per-event hop timestamps are not propagated and exchange timestamps are not assumed to share the local monotonic clock. The RTS 25 audit hook remains explicitly proof-of-concept and non-compliance-grade; without a verified PTP mapping, its clock drift fields are diagnostic placeholders and cannot establish regulatory clock compliance.
 
+## Hardening follow-up
+
+Hot archive tick slots use atomic payload words under a sequence lock, and LVC snapshot reads return owned values with distinct found/not-found/contended results and bounded backoff. Entitlement table readers pin their selected epoch while the single control-plane writer waits before reusing that table; subscribers are reauthorized and filtered by venue and asset class on each publish, and revoked or narrowed rules evict them on the next event. Health degradation reports new overload/failure counts since the last health sample, plus persistent saturation and capacity failures. Recovery table overflow and LVC insert failures remain exported; either makes health degraded.
+
+The HTTP endpoint accepts GET only, ignores query strings when matching paths, returns an error on truncated metrics, and uses a 100 ms client timeout to bound serial-server starvation. Runtime shutdown watchdog and HTTP threads start before main-thread affinity is applied. UDP unicast no longer sets `SO_REUSEADDR`; an optional `feed_allowed_source_ip` config filters senders, and MoldUDP64 heartbeats flag unseen tail sequence ranges for replay. The built-in runtime config has no S3 bucket; deployments must set `s3_bucket` explicitly. `force_exit_timeout_ms` rejects 0 and values above `INT64_MAX`, and fixed-size config copies reject truncation. Parquet cache replacement is atomic, Tiingo tickers are URL-encoded, and pagination has a configurable page cap (default 1,000).
+
 ## Toolchain
 
 | Item | Baseline/final environment |
@@ -59,19 +65,19 @@ The workflow triggers on both `push` and `pull_request`. This report has no host
 | README strict C++ single-file build (`c++ -std=c++20 -O3 -Wall -Wextra -Werror ... md_runtime_main.cpp`) | PASS | PASS | Single-file command links successfully; final also adds `-Wshadow -Wconversion -Wpedantic` |
 | `./build/md_runtime --version` | PASS | PASS | version is `1.0.0`, contract `v1.0`, wire `v1` |
 | `./build/md_runtime --oneshot --metrics` | NOT RUN | PASS | starts HTTP and exits; no feed packets required |
-| `python3 cpp/tests/run_regression_suite.py` | PASS (18 at baseline) | PASS (21 current) | The command prints `[PASS NN/21]` for the 21 discovered C++ test programs. Latest local run worst benchmark delta +24.98%, within the host-specific +35% gate. |
+| `python3 cpp/tests/run_regression_suite.py` | PASS (18 at baseline) | PASS (21 current) | Latest local run worst benchmark delta +30.29%, within the +35% gate. |
 | `test_hotpath_allocations.cpp` | NOT PRESENT | PASS locally (macOS counter) | Current regression suite includes 1,000 steady-state iterations on each of two partitions. macOS counts global C++ allocation operators; Linux adds `malloc`/`calloc`/`realloc`/`free` linker wrappers, but that instrumentation awaits Linux CI. |
 | `test_os_affinity.cpp` | NOT PRESENT | PARTIALLY VERIFIED | Compiles on macOS, whose validation-only branch does not assert OS affinity. Linux test pins a worker, performs work, then reads back the mask inside that thread; hosted execution pending. |
 | `test_shutdown_deadline.cpp` | NOT PRESENT | PASS | Child process blocks indefinitely; test asserts exit code 6, the queued/unflushed-data-loss warning, and 100 ms–2 s elapsed time. |
 | `python3 cpp/scripts/package_release.py` | PASS | PASS | final manifest includes 39 staged files; package output checked twice for deterministic hash |
-| `uv run pytest -v` | PASS (21) | Pending Phase 5 rerun | Live Tiingo/FRED tests are skipped because credentials were not supplied. |
+| `uv run pytest -v` | PASS (21) | PASS (37 passed, 2 skipped) | Live Tiingo/FRED tests are skipped because credentials were not supplied. |
 | `uv run ruff check .` | FAIL (5 E501) | PASS | all checks passed |
 | `uv run marketdata init` | PASS | PASS | local DuckDB initialization |
 | `uv run marketdata ingest --source csv --file tests/fixtures/prices_sample.csv` | PASS | PASS | local CSV path; no live API credentials involved |
 | `uv run marketdata validate` | PASS | PASS | final reports zero issues for fixture data |
 | `python3 cpp/tests/run_sanitizers.py address` | NOT RUN | PASS | Separate ASan build for all 21 programs and runtime compilation. |
 | `python3 cpp/tests/run_sanitizers.py undefined` | NOT RUN | PASS | Separate UBSan build for all 21 programs and runtime compilation. |
-| `python3 cpp/tests/run_sanitizers.py thread` | FAIL (8 races) | PARTIALLY RESOLVED | Local macOS TSan run passed all 21 programs and runtime integration. Linux TSan job is configured but has no hosted run result linked here, so overall cross-platform status remains partial. |
+| `python3 cpp/tests/run_sanitizers.py thread` | FAIL (8 races) | PASS locally | Local macOS TSan run passed all 21 programs and runtime integration. Linux hosted execution remains unverified. |
 | ShellCheck all fenced Markdown Bash blocks | FAIL (1 invalid `kill -TERM <pid>` example) | PASS | final helper passed all fenced Bash blocks |
 | ShellCheck `.sh` files | PASS (none found) | PASS (none found) | inventory contains no shell script files; Python helper invokes ShellCheck for Markdown blocks |
 | Relative Markdown links | PASS | PASS | checked referenced relative paths exist |
@@ -81,11 +87,27 @@ The workflow triggers on both `push` and `pull_request`. This report has no host
 ## Scope and limitations
 
 - Historical `validation/DRILL_REPORT.md` PASS entries remain reports of a previous operator. The original package/process is absent, so current independent status for those exact drill steps is UNVERIFIABLE.
-- The final TSan integration deliberately verifies unavailable archival writes: runtime exits with code 5 and reports `archival_flushed=false` when archival data is queued. A successful production S3 drain is not claimed.
+- The TSan runtime integration deliberately exercises unavailable archival writes: runtime exits 0 after reporting buffered unflushed events. A successful production S3 drain is not claimed.
 - Replay over TCP, actual S3 persistence, live provider behavior, and per-partition runtime worker threads remain unimplemented or unverified. Linux affinity code is implemented and has a mask-verification test, but awaits Linux CI execution. macOS remains validation-only.
 - Allocation counting now passes for warmed SPSC push/pop, envelope construction, and partition fan-out. This does not cover every adapter, recovery, runtime, or library path; broader zero-allocation behavior is unverified.
 - The local macOS allocation test counts global C++ allocation operators only. The Linux build adds GNU ld wrappers for `malloc`, `calloc`, `realloc`, and `free`; that Linux instrumentation is configured for CI and awaits hosted execution.
 - `force_exit_timeout_ms` is enforced with a process-level watchdog. A blocked shutdown exits abruptly with code 6; this does not guarantee persistence of queued data.
 - FRED vintage dates have date-level, conservative end-of-day precision; exact intraday publication times are not supplied by the selected response format.
+- Health degradation is an interval signal over increases since the last health sample; cumulative counters remain available separately for diagnosis.
+- Lower-depth entitlement authorization is rechecked, but the distribution bus does not currently construct L1/L2 views from L3 messages; consumers need a feed matching their authorized depth. Replay is still a logging client, and the production S3 transport remains unavailable in this binary.
 - No dependency was added. `pyproject.toml` remains aligned to the existing C++ platform release version `1.0.0`.
+
+## Audit finding commits
+
+Phase commits group the related findings, with identifiers in each commit message:
+
+| Findings | Commit |
+|---|---|
+| F1–F3 | `d296a08` |
+| F4–F9 | `9a7078b` |
+| F10–F12 | `a05bfcf` |
+| F13–F15 | `e254e7d` |
+| F16–F19 | `7a92196` |
+| F20 | `4c79b39` |
+| Phase 7 hardening list | Pending commit |
 

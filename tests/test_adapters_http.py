@@ -91,6 +91,32 @@ def test_tiingo_requires_api_key(monkeypatch) -> None:
         adapter.fetch(["AAPL"], start_date=date(2024, 1, 2), end_date=date(2024, 1, 3))
 
 
+def test_tiingo_encodes_ticker_and_bounds_pagination(monkeypatch) -> None:
+    monkeypatch.setenv("TIINGO_API_KEY", "test-tiingo-key")
+    seen_paths: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.raw_path)
+        return httpx.Response(
+            200,
+            json=[{
+                "date": "2024-01-02T00:00:00Z", "open": 1, "high": 1,
+                "low": 1, "close": 1, "volume": 1, "adjClose": 1,
+            }],
+        )
+
+    adapter = TiingoAdapter(
+        MarketDataConfig(), client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    with pytest.raises(RuntimeError, match="exceeded 2 pages"):
+        adapter.fetch(
+            ["BRK B"], start_date=date(2024, 1, 2), end_date=date(2024, 1, 2),
+            page_size=1, max_pages=2,
+        )
+    assert b"BRK%20B" in seen_paths[0]
+    assert len(seen_paths) == 2
+
+
 def test_fred_adapter_release_timestamps_and_missing_value_logged(monkeypatch) -> None:
     monkeypatch.setenv("FRED_API_KEY", "test-fred-key")
     cfg = MarketDataConfig()

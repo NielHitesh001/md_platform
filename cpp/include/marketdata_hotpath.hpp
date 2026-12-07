@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <type_traits>
 
 namespace md::hotpath {
@@ -314,10 +315,16 @@ struct OrderBookL2 {
         if (bid_sz > 0) {
             bids[0] = PriceLevel{.price_ns = bid_px, .size = bid_sz, .order_count = 1};
             if (bid_levels == 0) bid_levels = 1;
+        } else {
+            bids = {};
+            bid_levels = 0;
         }
         if (ask_sz > 0) {
             asks[0] = PriceLevel{.price_ns = ask_px, .size = ask_sz, .order_count = 1};
             if (ask_levels == 0) ask_levels = 1;
+        } else {
+            asks = {};
+            ask_levels = 0;
         }
     }
 
@@ -432,6 +439,7 @@ class LatestValueCache {
     };
 
 public:
+    enum class SnapshotReadResult : std::uint8_t { Found, NotFound, Contended };
     struct Slot {
         std::atomic<std::uint64_t> seq_lock{0};
         std::atomic<std::uint64_t> instrument_id{0};
@@ -485,10 +493,13 @@ public:
         return false;
     }
 
-    [[nodiscard]] const CanonicalEnvelope* get(std::uint64_t instrument_id) const noexcept {
-        thread_local CanonicalEnvelope snapshot{};
+    [[nodiscard]] std::optional<CanonicalEnvelope> get(
+        std::uint64_t instrument_id) const noexcept {
+        CanonicalEnvelope snapshot{};
         OrderBookL2<DepthLevels> book{};
-        return try_read_snapshot(instrument_id, snapshot, book) ? &snapshot : nullptr;
+        return read_snapshot(instrument_id, snapshot, book) == SnapshotReadResult::Found
+                   ? std::optional<CanonicalEnvelope>{snapshot}
+                   : std::nullopt;
     }
 
     // Wait-free / optimistic-read snapshot for off-hot-path query readers.
@@ -496,25 +507,37 @@ public:
     [[nodiscard]] bool try_read_snapshot(std::uint64_t instrument_id,
                                          CanonicalEnvelope& out_env,
                                          OrderBookL2<DepthLevels>& out_book) const noexcept {
+        return read_snapshot(instrument_id, out_env, out_book) == SnapshotReadResult::Found;
+    }
+
+    [[nodiscard]] SnapshotReadResult read_snapshot(
+        std::uint64_t instrument_id,
+        CanonicalEnvelope& out_env,
+        OrderBookL2<DepthLevels>& out_book) const noexcept {
         const auto idx = instrument_id % MaxInstruments;
         for (std::size_t i = 0; i < MaxInstruments; ++i) {
             const auto& slot = slots_[(idx + i) % MaxInstruments];
-            if (!slot.occupied.load(std::memory_order_acquire)) return false;
+            if (!slot.occupied.load(std::memory_order_acquire)) return SnapshotReadResult::NotFound;
             if (slot.instrument_id.load(std::memory_order_relaxed) == instrument_id) {
-                for (int attempt = 0; attempt < 4; ++attempt) {
+                for (int attempt = 0; attempt < 16; ++attempt) {
                     const auto s1 = slot.seq_lock.load(std::memory_order_seq_cst);
-                    if ((s1 & 1ULL) != 0ULL) continue;
+                    if ((s1 & 1ULL) != 0ULL) {
+                        for (int spin = 0; spin < (1 << (attempt < 6 ? attempt : 6)); ++spin) {
+                            std::atomic_signal_fence(std::memory_order_seq_cst);
+                        }
+                        continue;
+                    }
                     const auto instrument = slot.instrument_id.load(std::memory_order_relaxed);
                     out_env = slot.latest.load();
                     out_book = slot.book.load();
                     const auto s2 = slot.seq_lock.load(std::memory_order_seq_cst);
-                    if (instrument != instrument_id) return false;
-                    if (s1 == s2) return true;
+                    if (instrument != instrument_id) return SnapshotReadResult::NotFound;
+                    if (s1 == s2) return SnapshotReadResult::Found;
                 }
-                return false;
+                return SnapshotReadResult::Contended;
             }
         }
-        return false;
+        return SnapshotReadResult::NotFound;
     }
 
 private:
@@ -615,7 +638,8 @@ public:
         return dist_ok;
     }
 
-    [[nodiscard]] const CanonicalEnvelope* snapshot(std::uint64_t instrument_id) const noexcept {
+    [[nodiscard]] std::optional<CanonicalEnvelope> snapshot(
+        std::uint64_t instrument_id) const noexcept {
         return lvc_.get(instrument_id);
     }
 

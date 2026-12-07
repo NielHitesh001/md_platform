@@ -20,7 +20,7 @@ enum class PutObjectStatus : std::uint8_t {
 };
 
 struct S3SinkConfig {
-    std::array<char, 64> bucket{"md-archive"};
+    std::array<char, 64> bucket{};
     std::array<char, 64> prefix{"segments/v1"};
     std::array<char, 32> region{"us-east-1"};
     std::array<char, 32> run_id{};

@@ -59,6 +59,11 @@ public:
                 return;
             }
         }
+        stale_table_overflows_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t stale_table_overflows() const noexcept {
+        return stale_table_overflows_.load(std::memory_order_relaxed);
     }
 
     void clear_stale(std::uint64_t instrument_id) noexcept {
@@ -169,6 +174,7 @@ private:
     std::atomic<std::uint64_t> venue_gap_from_seq_{0};
     std::atomic<std::uint64_t> venue_gap_to_seq_{0};
     std::atomic<bool> venue_recovery_pending_{false};
+    std::atomic<std::uint64_t> stale_table_overflows_{0};
 };
 
 [[nodiscard]] inline md::hotpath::CanonicalEnvelope make_gap_notice(

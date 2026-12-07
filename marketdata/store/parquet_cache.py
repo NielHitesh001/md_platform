@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 import polars as pl
@@ -19,9 +21,16 @@ def cache_path_for(
 
 
 def write_parquet(df: pl.DataFrame, path: Path) -> Path:
-    """Write a Polars DataFrame to Parquet, creating parent directories."""
+    """Atomically replace a Parquet cache file after a complete write."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    df.write_parquet(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        df.write_parquet(tmp_path)
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return path
 
 

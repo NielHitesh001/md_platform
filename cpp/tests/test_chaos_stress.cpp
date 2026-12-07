@@ -239,7 +239,7 @@ void test_saturated_rings_and_recovery() {
     auto h_rec = platform->health_status();
     assert(h_rec.live);
     assert(h_rec.ready);      // Rings drained -> ready again
-    assert(h_rec.degraded);   // Latched edge_backpressure_drops remains observable
+    assert(!h_rec.degraded);  // No new overloads or failures in this health window
     assert(h_rec.max_dist_ring_fill == 0.0);
     assert(h_rec.max_archive_ring_fill == 0.0);
 }

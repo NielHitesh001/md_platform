@@ -193,6 +193,29 @@ public:
         pending_count_ = 0;
     }
 
+    void on_feed_heartbeat(std::uint64_t next_sequence) noexcept {
+        if (!sequence_initialized_) {
+            arbitrator_.reset(next_sequence);
+            sequence_initialized_ = true;
+            return;
+        }
+        const auto expected = arbitrator_.next_expected_seq();
+        if (next_sequence > expected) {
+            alerts_.on_sequence_gap();
+            recovery_tracker_.mark_venue_stale(expected, next_sequence - 1);
+            (void)replay_client_.request_replay(md::recovery::ReplayRequest{
+                .venue_id = venue_id_,
+                .instrument_id = 0,
+                .from_seq = expected,
+                .to_seq = next_sequence - 1,
+            });
+        }
+    }
+
+    [[nodiscard]] std::uint64_t next_expected_feed_sequence() const noexcept {
+        return arbitrator_.next_expected_seq();
+    }
+
     void poll_pending_reorder(std::uint64_t now_ns) noexcept {
         while (pending_count_ > 0 && now_ns >= oldest_pending_time() &&
                now_ns - oldest_pending_time() >= kReorderWaitNs) {
@@ -351,6 +374,10 @@ public:
 
     [[nodiscard]] std::uint64_t recovery_update_rejects() const noexcept {
         return recovery_update_rejects_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t recovery_stale_table_overflows() const noexcept {
+        return recovery_tracker_.stale_table_overflows();
     }
 
     // Drain distribution ring for M2M unconflated consumers + feed edge conflation for human UI.
@@ -512,7 +539,10 @@ public:
         double max_arch = 0.0;
         md::archive::ArchiveTelemetry agg_arch{};
         collect_ring_and_archive_stats(max_dist, max_arch, agg_arch);
-        return control_.check_health(alerts_, agg_arch, max_dist, max_arch);
+        auto health = control_.check_health(alerts_, agg_arch, max_dist, max_arch);
+        health.degraded = health.degraded || lvc_insert_failures() != 0 ||
+                          recovery_tracker_.stale_table_overflows() != 0;
+        return health;
     }
 
     [[nodiscard]] md::control::PlatformTelemetrySnapshot telemetry() const noexcept {

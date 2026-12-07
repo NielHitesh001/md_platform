@@ -35,6 +35,22 @@ def test_parquet_cache_roundtrip(tmp_path: Path) -> None:
     assert loaded.equals(df)
 
 
+def test_parquet_write_failure_keeps_existing_cache_atomic(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "atomic.parquet"
+    original = pl.DataFrame({"value": [1]})
+    original.write_parquet(path)
+
+    def fail_write(self, destination, *args, **kwargs):
+        Path(destination).write_bytes(b"partial")
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr(pl.DataFrame, "write_parquet", fail_write)
+    with pytest.raises(OSError, match="simulated disk failure"):
+        write_parquet(pl.DataFrame({"value": [2]}), path)
+    assert read_parquet(path).equals(original)
+    assert list(tmp_path.glob(".atomic.parquet.*.tmp")) == []
+
+
 def test_as_of_excludes_future_fundamentals_and_handles_restatements(tmp_path: Path) -> None:
     with MarketDataStore(tmp_path / "pit.duckdb") as store:
         store.init_schema()

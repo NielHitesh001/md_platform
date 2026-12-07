@@ -98,11 +98,11 @@ void test_multi_process_and_multi_host_fanout() {
 
     for (std::size_t p = 0; p < platform.kTotalPartitions; ++p) {
         platform.poll_distribution(p, 1'001'000, [&](const CanonicalEnvelope& e) {
-            bus.publish_unconflated(e);
+            bus.publish_unconflated(e, 1);
         });
     }
     platform.conflator().flush_due(1'001'000, [&](const CanonicalEnvelope& e) {
-        bus.publish_conflated(e);
+        bus.publish_conflated(e, 1);
     });
 
     // SHM ring (usable cap 3) accepted 3 and signaled 1 backpressure; RDMA batched 4 ticks into 2 frames.
@@ -117,8 +117,20 @@ void test_multi_process_and_multi_host_fanout() {
 
     // Disconnected transport is cleanly skipped without crashing.
     grpc_sender.connected = false;
-    bus.publish_conflated(make_tick(42, 5, 100'005, 2'000'000));
+    bus.publish_conflated(make_tick(42, 5, 100'005, 2'000'000), 1);
     assert(bus.metrics().disconnected_skips == 1);
+
+    grpc_sender.connected = true;
+    const auto conflated_before_revoke = bus.metrics().conflated_published;
+    assert(platform.control().update_entitlement(
+        platform.entitlements(),
+        EntitlementRule{ui_key, DeliveryMode::Denied, DepthLevel::None}));
+    bus.publish_conflated(make_tick(42, 6, 100'006, 2'000'100), 1);
+    assert(bus.metrics().conflated_published == conflated_before_revoke);
+    // Invalid enum values are rejected at rule publication.
+    assert(!platform.control().update_entitlement(
+        platform.entitlements(),
+        EntitlementRule{m2m_key, static_cast<DeliveryMode>(200), DepthLevel::L3}));
 }
 
 void test_remote_batch_stays_bounded_after_backpressure() {

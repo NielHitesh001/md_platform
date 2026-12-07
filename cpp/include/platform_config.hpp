@@ -39,6 +39,7 @@ enum class ConfigError : std::uint8_t {
     NonexistentCpuCore = 17,
     NumaNodeMismatch = 18,
     InvalidSyntax = 19,
+    InvalidTimeout = 20,
 };
 
 [[nodiscard]] constexpr std::string_view config_error_to_string(ConfigError err) noexcept {
@@ -83,6 +84,8 @@ enum class ConfigError : std::uint8_t {
             return "configured NUMA node does not match NIC NUMA node";
         case ConfigError::InvalidSyntax:
             return "invalid configuration syntax or value";
+        case ConfigError::InvalidTimeout:
+            return "force_exit_timeout_ms must be in [1, INT64_MAX]";
     }
     return "unknown configuration error";
 }
@@ -128,6 +131,7 @@ struct PlatformConfig {
     std::array<char, 64> feed_bind_ip{'1', '2', '7', '.', '0', '.', '0', '.', '1', '\0'};
     std::uint16_t feed_port{0};
     std::array<char, 64> feed_multicast_group{};
+    std::array<char, 64> feed_allowed_source_ip{};
     int feed_rcvbuf_bytes{262144};
     std::array<char, 16> log_level{'i', 'n', 'f', 'o', '\0'};
     std::uint64_t force_exit_timeout_ms{5000};
@@ -171,6 +175,10 @@ struct PlatformConfig {
                 kRuntimeArchiveMaxSegmentEvents * sizeof(md::hotpath::CanonicalEnvelope) ||
             archive_max_iops_per_sec > 10'000'000ULL) {
             return fail(ConfigError::DangerousRateLimit);
+        }
+        if (force_exit_timeout_ms == 0 ||
+            force_exit_timeout_ms > static_cast<std::uint64_t>(INT64_MAX)) {
+            return fail(ConfigError::InvalidTimeout);
         }
         if (shared_partitions == 0 || fast_lane_partitions == 0) {
             return fail(ConfigError::InvalidPartitionCount);
@@ -236,12 +244,13 @@ inline bool parse_bool(std::string_view sv, bool& out) noexcept {
 }
 
 template <std::size_t N>
-void copy_cstr(std::array<char, N>& dst, std::string_view src) noexcept {
+bool copy_cstr(std::array<char, N>& dst, std::string_view src) noexcept {
     dst.fill('\0');
     const std::size_t n = std::min(src.size(), N - 1);
     if (n > 0) {
         std::memcpy(dst.data(), src.data(), n);
     }
+    return n == src.size();
 }
 
 [[nodiscard]] inline bool parse_entitlement_spec(std::string_view spec,
@@ -266,6 +275,13 @@ void copy_cstr(std::array<char, N>& dst, std::string_view src) noexcept {
     if (!parse_int(parts[0], firm) || !parse_int(parts[1], user) ||
         !parse_int(parts[2], venue) || !parse_int(parts[3], ac) ||
         !parse_int(parts[4], mode) || !parse_int(parts[5], depth)) {
+        return false;
+    }
+    if (mode > static_cast<std::uint8_t>(md::dist::DeliveryMode::UnconflatedRealTime) ||
+        depth > static_cast<std::uint8_t>(md::dist::DepthLevel::L3) ||
+        (ac != static_cast<std::uint8_t>(md::hotpath::AssetClass::Equity) &&
+         ac != static_cast<std::uint8_t>(md::hotpath::AssetClass::Option) &&
+         ac != static_cast<std::uint8_t>(md::hotpath::AssetClass::FixedIncome))) {
         return false;
     }
 
@@ -363,29 +379,31 @@ template <std::size_t MaxInitialEntitlements, std::size_t ErrBufSize = 256>
         } else if (key == "fast_lane_partitions") {
             if (!detail::parse_int(val, cfg.fast_lane_partitions)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "s3_bucket") {
-            detail::copy_cstr(cfg.s3_config.bucket, val);
+            if (!detail::copy_cstr(cfg.s3_config.bucket, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "s3_prefix") {
-            detail::copy_cstr(cfg.s3_config.prefix, val);
+            if (!detail::copy_cstr(cfg.s3_config.prefix, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "s3_max_retries") {
             if (!detail::parse_int(val, cfg.s3_config.max_retries)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "contract_version") {
-            detail::copy_cstr(cfg.contract_version, val);
+            if (!detail::copy_cstr(cfg.contract_version, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "allow_overlapping_cores") {
             if (!detail::parse_bool(val, cfg.allow_overlapping_cores)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "metrics_port") {
             if (!detail::parse_int(val, cfg.metrics_port)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "metrics_bind_addr") {
-            detail::copy_cstr(cfg.metrics_bind_addr, val);
+            if (!detail::copy_cstr(cfg.metrics_bind_addr, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "feed_bind_ip") {
-            detail::copy_cstr(cfg.feed_bind_ip, val);
+            if (!detail::copy_cstr(cfg.feed_bind_ip, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "feed_port") {
             if (!detail::parse_int(val, cfg.feed_port)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "feed_multicast_group") {
-            detail::copy_cstr(cfg.feed_multicast_group, val);
+            if (!detail::copy_cstr(cfg.feed_multicast_group, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
+        } else if (key == "feed_allowed_source_ip") {
+            if (!detail::copy_cstr(cfg.feed_allowed_source_ip, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "feed_rcvbuf_bytes") {
             if (!detail::parse_int(val, cfg.feed_rcvbuf_bytes)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "log_level") {
-            detail::copy_cstr(cfg.log_level, val);
+            if (!detail::copy_cstr(cfg.log_level, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "force_exit_timeout_ms") {
             if (!detail::parse_int(val, cfg.force_exit_timeout_ms)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key.starts_with("partition.")) {

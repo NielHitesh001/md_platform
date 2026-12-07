@@ -18,6 +18,7 @@ int main() {
         assert(dup2(output_pipe[1], STDERR_FILENO) == STDERR_FILENO);
         close(output_pipe[1]);
         md::runtime::ShutdownDeadline deadline(std::chrono::milliseconds(150));
+        deadline.arm();
         for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
     }
     close(output_pipe[1]);

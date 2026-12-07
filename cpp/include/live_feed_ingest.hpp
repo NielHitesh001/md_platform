@@ -37,6 +37,8 @@ struct IngestStats {
     std::atomic<std::uint64_t> packets_dropped_os{0};
     std::atomic<std::uint64_t> parse_errors{0};
     std::atomic<std::uint64_t> heartbeats_received{0};
+    std::atomic<std::uint64_t> heartbeat_tail_gaps{0};
+    std::atomic<std::uint64_t> packets_filtered_source{0};
     std::atomic<std::uint64_t> end_of_session_received{0};
     std::atomic<std::uint64_t> recv_errors{0};
     std::atomic<std::uint64_t> order_table_overflows{0};
@@ -75,7 +77,8 @@ public:
     [[nodiscard]] bool bind_udp(const char* bind_ip,
                                 std::uint16_t port,
                                 const char* multicast_group = nullptr,
-                                int requested_rcvbuf_bytes = 0) noexcept {
+                                int requested_rcvbuf_bytes = 0,
+                                const char* allowed_source_ip = nullptr) noexcept {
         close_socket();
         clear_error();
         stop_requested_.store(false, std::memory_order_release);
@@ -86,11 +89,13 @@ public:
             return false;
         }
 
-        int reuse = 1;
-        if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
-            record_errno("setsockopt(SO_REUSEADDR) failed");
-            close_socket();
-            return false;
+        if (multicast_group != nullptr && multicast_group[0] != '\0') {
+            int reuse = 1;
+            if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
+                record_errno("setsockopt(SO_REUSEADDR) failed");
+                close_socket();
+                return false;
+            }
         }
 
         if (requested_rcvbuf_bytes > 0) {
@@ -164,6 +169,15 @@ public:
                 return false;
             }
         }
+        allowed_source_enabled_ = false;
+        if (allowed_source_ip != nullptr && allowed_source_ip[0] != '\0') {
+            if (::inet_pton(AF_INET, allowed_source_ip, &allowed_source_addr_) != 1) {
+                record_error(EINVAL, "inet_pton(allowed_source_ip) failed: invalid IPv4 address");
+                close_socket();
+                return false;
+            }
+            allowed_source_enabled_ = true;
+        }
         return true;
     }
 
@@ -182,6 +196,9 @@ public:
     }
     [[nodiscard]] std::uint64_t os_packets_dropped() const noexcept { return os_packets_dropped_; }
     [[nodiscard]] std::uint64_t recv_error_count() const noexcept { return recv_error_count_; }
+    [[nodiscard]] std::uint64_t filtered_source_count() const noexcept {
+        return filtered_source_count_;
+    }
 
     [[nodiscard]] static constexpr bool os_drop_counter_supported() noexcept {
 #ifdef SO_RXQ_OVFL
@@ -244,6 +261,9 @@ public:
 
         alignas(cmsghdr) std::array<std::byte, 64> cbuf{};
         msghdr msg{};
+        sockaddr_in sender{};
+        msg.msg_name = &sender;
+        msg.msg_namelen = sizeof(sender);
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cbuf.data();
@@ -258,6 +278,10 @@ public:
             return false;
         }
         if (n == 0) return false;
+        if (allowed_source_enabled_ && sender.sin_addr.s_addr != allowed_source_addr_.s_addr) {
+            ++filtered_source_count_;
+            return false;
+        }
 
 #ifdef SO_RXQ_OVFL
         for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
@@ -354,6 +378,9 @@ private:
     std::uint32_t last_os_ovfl_{0};
 #endif
     std::uint64_t recv_error_count_{0};
+    std::uint64_t filtered_source_count_{0};
+    in_addr allowed_source_addr_{};
+    bool allowed_source_enabled_{false};
 };
 
 // Configurable deterministic packet-loss, burst-loss, reorder, and duplication profile.
@@ -669,6 +696,7 @@ public:
     std::size_t poll_moldudp64_batch(std::size_t max_datagrams,
                                      MoldAdapterT& mold_adapter,
                                      std::uint64_t now_ns) noexcept {
+        (void)now_ns;  // Reorder deadlines are advanced by the caller's separate poll path.
         std::size_t total_envelopes = 0;
         for (std::size_t i = 0; i < max_datagrams; ++i) {
             DatagramPacket pkt{};
@@ -687,6 +715,9 @@ public:
             }
             if (hdr.is_heartbeat()) {
                 ++stats_.heartbeats_received;
+                const auto expected_before = platform_.next_expected_feed_sequence();
+                platform_.on_feed_heartbeat(hdr.sequence);
+                if (hdr.sequence > expected_before) ++stats_.heartbeat_tail_gaps;
                 continue;
             }
             if (hdr.is_end_of_session()) {
@@ -730,7 +761,11 @@ public:
                 payload_len,
                 pkt.nic_ingest_ts_ns,
                 [&](const md::hotpath::CanonicalEnvelope& env) noexcept {
-                    platform_.on_feed_packet(env, pkt.line_flag, now_ns);
+                    const auto process_now_ns = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+                    platform_.on_feed_packet(env, pkt.line_flag, process_now_ns);
                 });
             if (driver_.metrics().malformed_packets > prev_malformed) {
                 stats_.parse_errors += (driver_.metrics().malformed_packets - prev_malformed);
@@ -769,6 +804,7 @@ public:
     void sync_udp_stats(const UdpDatagramSource& udp_source) noexcept {
         stats_.packets_dropped_os = udp_source.os_packets_dropped();
         stats_.recv_errors = udp_source.recv_error_count();
+        stats_.packets_filtered_source = udp_source.filtered_source_count();
     }
 
     [[nodiscard]] bool end_of_session() const noexcept { return end_of_session_; }

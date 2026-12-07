@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
 from datetime import time as dt_time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import polars as pl
@@ -54,10 +55,13 @@ class TiingoAdapter(BaseAdapter):
         page_size: int = 500,
         security_id_map: dict[str, str] | None = None,
         ingested_at: datetime | None = None,
+        max_pages: int = 1000,
     ) -> AdapterResult:
         """Fetch daily EOD bars for ``tickers`` and return canonical ``prices_daily`` rows."""
         if self.config.tiingo_api_key is None:
             raise ValueError("TIINGO_API_KEY environment variable is required")
+        if page_size <= 0 or max_pages <= 0:
+            raise ValueError("page_size and max_pages must be positive")
 
         token = self.config.tiingo_api_key.get_secret_value()
         headers = {
@@ -81,8 +85,13 @@ class TiingoAdapter(BaseAdapter):
             for ticker in tickers:
                 sec_id = (security_id_map or {}).get(ticker, ticker)
                 offset = 0
+                pages = 0
                 while True:
-                    url = f"{self.config.tiingo_base_url}/tiingo/daily/{ticker}/prices"
+                    if pages >= max_pages:
+                        raise RuntimeError(f"Tiingo pagination exceeded {max_pages} pages")
+                    pages += 1
+                    encoded_ticker = quote(ticker, safe="")
+                    url = f"{self.config.tiingo_base_url}/tiingo/daily/{encoded_ticker}/prices"
                     params = {
                         "startDate": start_date.isoformat(),
                         "endDate": end_date.isoformat(),

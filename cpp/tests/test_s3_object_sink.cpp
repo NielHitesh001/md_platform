@@ -64,6 +64,8 @@ void test_transient_retry_and_backoff() {
     };
     RecordingBackoff backoff;
     S3ObjectSink sink(transport, backoff, S3SinkConfig{
+        .bucket = {"md-archive"},
+        .prefix = {"segments/v1"},
         .max_retries = 3,
         .initial_backoff_ns = 50'000'000ULL,
         .max_backoff_ns = 200'000'000ULL,
@@ -87,7 +89,7 @@ void test_transient_retry_and_backoff() {
 void test_segment_keys_do_not_collide_on_reused_local_ids() {
     FaultInjectingS3Transport transport;
     RecordingBackoff backoff;
-    S3ObjectSink sink(transport, backoff);
+    S3ObjectSink sink(transport, backoff, S3SinkConfig{.bucket = {"md-archive"}, .prefix = {"segments/v1"}});
     std::array<std::byte, 128> payload{};
     assert(sink.put_segment(1, payload.data(), payload.size()));
     assert(sink.put_segment(1, payload.data(), payload.size()));
@@ -99,7 +101,7 @@ void test_permanent_error_no_retry() {
     FaultInjectingS3Transport transport;
     transport.scripted_responses = {PutObjectStatus::PermanentError};
     RecordingBackoff backoff;
-    S3ObjectSink sink(transport, backoff);
+    S3ObjectSink sink(transport, backoff, S3SinkConfig{.bucket = {"md-archive"}, .prefix = {"segments/v1"}});
 
     std::array<std::byte, 64> payload{};
     assert(!sink.put_segment(7, payload.data(), payload.size()));
@@ -120,6 +122,8 @@ void test_pipeline_integration_with_retry_exhaustion() {
     };
     RecordingBackoff backoff;
     S3ObjectSink sink(transport, backoff, S3SinkConfig{
+        .bucket = {"md-archive"},
+        .prefix = {"segments/v1"},
         .max_retries = 2,
         .initial_backoff_ns = 10'000'000ULL,
         .max_backoff_ns = 100'000'000ULL,

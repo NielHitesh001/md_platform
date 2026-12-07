@@ -38,8 +38,8 @@ int main() {
     assert(partition.process(env, 1'010'000));
     assert(partition.partition_seq() == 1);
 
-    const auto* snap = partition.snapshot(42);
-    assert(snap != nullptr);
+    const auto snap = partition.snapshot(42);
+    assert(snap.has_value());
     assert(snap->get_payload<EquityL3Payload>().price_ns == 185'500'000'000LL);
 
     CanonicalEnvelope out_dist{};

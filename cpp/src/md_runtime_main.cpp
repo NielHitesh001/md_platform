@@ -82,7 +82,6 @@ numa_node = -1
 base_core = -1
 shared_partitions = 2
 fast_lane_partitions = 1
-s3_bucket = md-prod-archive
 s3_prefix = segments/v1
 s3_max_retries = 3
 metrics_bind_addr = 127.0.0.1
@@ -303,6 +302,8 @@ int main(int argc, char** argv) {
     }
 
     md::config::PlatformConfig<64> cfg;
+    // The built-in configuration must never silently target a production bucket.
+    cfg.s3_config.bucket.fill('\0');
     std::array<char, 256> parse_err{};
     const auto parse_res = md::config::parse_config_kv_detailed(config_view, cfg, parse_err);
     if (!parse_res.valid) {
@@ -316,12 +317,26 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (cli_allow_overlap) cfg.allow_overlapping_cores = true;
-    if (has_cli_log_level) md::config::detail::copy_cstr(cfg.log_level, cli_log_level);
+    if (has_cli_log_level && !md::config::detail::copy_cstr(cfg.log_level, cli_log_level)) {
+        std::cerr << "[ERROR] --log-level value is too long\n";
+        return 2;
+    }
     if (has_cli_metrics_port) cfg.metrics_port = cli_metrics_port;
-    if (has_cli_metrics_bind) md::config::detail::copy_cstr(cfg.metrics_bind_addr, cli_metrics_bind);
-    if (has_cli_feed_bind) md::config::detail::copy_cstr(cfg.feed_bind_ip, cli_feed_bind);
+    if (has_cli_metrics_bind &&
+        !md::config::detail::copy_cstr(cfg.metrics_bind_addr, cli_metrics_bind)) {
+        std::cerr << "[ERROR] --metrics-bind value is too long\n";
+        return 2;
+    }
+    if (has_cli_feed_bind && !md::config::detail::copy_cstr(cfg.feed_bind_ip, cli_feed_bind)) {
+        std::cerr << "[ERROR] --feed-bind value is too long\n";
+        return 2;
+    }
     if (has_cli_feed_port) cfg.feed_port = cli_feed_port;
-    if (has_cli_feed_mcast) md::config::detail::copy_cstr(cfg.feed_multicast_group, cli_feed_mcast);
+    if (has_cli_feed_mcast &&
+        !md::config::detail::copy_cstr(cfg.feed_multicast_group, cli_feed_mcast)) {
+        std::cerr << "[ERROR] --feed-mcast value is too long\n";
+        return 2;
+    }
     if (has_cli_feed_rcvbuf) cfg.feed_rcvbuf_bytes = cli_feed_rcvbuf;
     if (has_cli_force_timeout) cfg.force_exit_timeout_ms = cli_force_timeout;
 
@@ -380,17 +395,10 @@ int main(int argc, char** argv) {
                   << static_cast<int>(deploy_res.error) << "): " << deploy_res.message << "\n";
         return 3;
     }
-#if defined(__linux__)
-    const auto requested_cpu = cfg.effective_partition_cpu(0);
-    if (requested_cpu >= 0) {
-        const int affinity_error = md::platform::apply_current_thread_cpu_affinity(requested_cpu);
-        if (affinity_error != 0) {
-            std::cerr << "[ERROR] Failed to apply Linux runtime-thread CPU affinity to CPU "
-                      << requested_cpu << ": " << std::strerror(affinity_error) << "\n";
-            return 3;
-        }
-    }
-#endif
+    // Construct the watchdog before pinning the feed/main thread so its thread
+    // inherits the process's unrestricted affinity mask.
+    md::runtime::ShutdownDeadline shutdown_deadline(
+        std::chrono::milliseconds(cfg.force_exit_timeout_ms));
 
     if (!install_signal_handlers()) {
         std::cerr << "[ERROR] Failed to install SIGTERM/SIGINT signal handlers\n";
@@ -406,7 +414,11 @@ int main(int argc, char** argv) {
     if (cfg.feed_port > 0) {
         const char* mcast =
             (cfg.feed_multicast_group[0] != '\0') ? cfg.feed_multicast_group.data() : nullptr;
-        if (!udp_rx->bind_udp(cfg.feed_bind_ip.data(), cfg.feed_port, mcast, cfg.feed_rcvbuf_bytes)) {
+        const char* source_filter = cfg.feed_allowed_source_ip[0] != '\0'
+                                        ? cfg.feed_allowed_source_ip.data()
+                                        : nullptr;
+        if (!udp_rx->bind_udp(cfg.feed_bind_ip.data(), cfg.feed_port, mcast,
+                              cfg.feed_rcvbuf_bytes, source_filter)) {
             std::cerr << "[ERROR] Failed to bind UDP feed socket on " << cfg.feed_bind_ip.data()
                       << ":" << cfg.feed_port << " (" << udp_rx->last_error_message() << ")\n";
             return 4;
@@ -438,6 +450,18 @@ int main(int argc, char** argv) {
         }
         active_http_port = http_srv.bound_port();
     }
+
+#if defined(__linux__)
+    const auto requested_cpu = cfg.effective_partition_cpu(0);
+    if (requested_cpu >= 0) {
+        const int affinity_error = md::platform::apply_current_thread_cpu_affinity(requested_cpu);
+        if (affinity_error != 0) {
+            std::cerr << "[ERROR] Failed to apply Linux runtime-thread CPU affinity to CPU "
+                      << requested_cpu << ": " << std::strerror(affinity_error) << "\n";
+            return 3;
+        }
+    }
+#endif
 
     if (log_lvl <= LogLevel::Info) {
         std::cout << "[INFO] === MarketDataPlatform Runtime Startup ===\n"
@@ -568,8 +592,7 @@ int main(int argc, char** argv) {
     }
 
     udp_rx->request_stop();
-    md::runtime::ShutdownDeadline shutdown_deadline(
-        std::chrono::milliseconds(cfg.force_exit_timeout_ms));
+    shutdown_deadline.arm();
     const auto drain = platform->graceful_shutdown_drain(
         static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(

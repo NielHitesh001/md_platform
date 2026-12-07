@@ -56,9 +56,40 @@ class HotTickStore {
     static_assert(Capacity >= 2, "HotTickStore Capacity must be >= 2");
 
 public:
+    class AtomicEnvelope {
+        static constexpr std::size_t kWordCount =
+            (sizeof(md::hotpath::CanonicalEnvelope) + sizeof(std::uint64_t) - 1) /
+            sizeof(std::uint64_t);
+
+    public:
+        void store(const md::hotpath::CanonicalEnvelope& env) noexcept {
+            std::array<std::byte, kWordCount * sizeof(std::uint64_t)> bytes{};
+            std::memcpy(bytes.data(), &env, sizeof(env));
+            for (std::size_t i = 0; i < kWordCount; ++i) {
+                std::uint64_t word = 0;
+                std::memcpy(&word, bytes.data() + i * sizeof(word), sizeof(word));
+                words_[i].store(word, std::memory_order_seq_cst);
+            }
+        }
+
+        [[nodiscard]] md::hotpath::CanonicalEnvelope load() const noexcept {
+            std::array<std::byte, kWordCount * sizeof(std::uint64_t)> bytes{};
+            for (std::size_t i = 0; i < kWordCount; ++i) {
+                const auto word = words_[i].load(std::memory_order_seq_cst);
+                std::memcpy(bytes.data() + i * sizeof(word), &word, sizeof(word));
+            }
+            md::hotpath::CanonicalEnvelope env{};
+            std::memcpy(&env, bytes.data(), sizeof(env));
+            return env;
+        }
+
+    private:
+        std::array<std::atomic<std::uint64_t>, kWordCount> words_{};
+    };
+
     struct Slot {
         std::atomic<std::uint64_t> seq_lock{0};
-        md::hotpath::CanonicalEnvelope env{};
+        AtomicEnvelope env{};
     };
 
     // Single-writer append (called on background archival/NVMe writer thread).
@@ -67,9 +98,9 @@ public:
         auto& slot = slots_[pos % Capacity];
 
         const std::uint64_t s = slot.seq_lock.load(std::memory_order_relaxed);
-        slot.seq_lock.store(s + 1, std::memory_order_release);  // Odd: write in progress.
-        slot.env = env;
-        slot.seq_lock.store(s + 2, std::memory_order_release);  // Even: consistent.
+        slot.seq_lock.store(s + 1, std::memory_order_seq_cst);  // Odd: write in progress.
+        slot.env.store(env);
+        slot.seq_lock.store(s + 2, std::memory_order_seq_cst);  // Even: consistent.
 
         if (oldest_ts_ns_.load(std::memory_order_relaxed) == 0 || pos < Capacity) {
             if (pos == 0) {
@@ -79,7 +110,8 @@ public:
         if (pos >= Capacity) {
             // Approximate oldest retained timestamp after wraparound.
             const auto& oldest_slot = slots_[(pos + 1) % Capacity];
-            oldest_ts_ns_.store(oldest_slot.env.header.ingest_ts_ns, std::memory_order_release);
+            oldest_ts_ns_.store(
+                oldest_slot.env.load().header.ingest_ts_ns, std::memory_order_release);
         }
 
         write_count_.store(pos + 1, std::memory_order_release);
@@ -104,11 +136,10 @@ public:
             md::hotpath::CanonicalEnvelope env{};
             bool stable = false;
             for (int attempt = 0; attempt < 4; ++attempt) {
-                const auto s1 = slot.seq_lock.load(std::memory_order_acquire);
+                const auto s1 = slot.seq_lock.load(std::memory_order_seq_cst);
                 if ((s1 & 1ULL) != 0ULL) continue;
-                env = slot.env;
-                std::atomic_thread_fence(std::memory_order_acquire);
-                const auto s2 = slot.seq_lock.load(std::memory_order_acquire);
+                env = slot.env.load();
+                const auto s2 = slot.seq_lock.load(std::memory_order_seq_cst);
                 if (s1 == s2) {
                     stable = true;
                     break;

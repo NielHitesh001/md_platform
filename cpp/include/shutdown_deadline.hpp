@@ -18,6 +18,8 @@ public:
     explicit ShutdownDeadline(std::chrono::milliseconds timeout)
         : watchdog_([this, timeout] {
               std::unique_lock lock(mutex_);
+              cv_.wait(lock, [this] { return armed_ || finished_; });
+              if (finished_) return;
               if (!cv_.wait_for(lock, timeout, [this] { return finished_; })) {
                   std::fputs(
                       "[ERROR] shutdown deadline exceeded; queued/unflushed data may be lost\n",
@@ -32,6 +34,14 @@ public:
 
     ~ShutdownDeadline() { finish(); }
 
+    void arm() noexcept {
+        {
+            std::lock_guard lock(mutex_);
+            armed_ = true;
+        }
+        cv_.notify_one();
+    }
+
     void finish() noexcept {
         {
             std::lock_guard lock(mutex_);
@@ -45,6 +55,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     bool finished_{false};
+    bool armed_{false};
     std::thread watchdog_;
 };
 
