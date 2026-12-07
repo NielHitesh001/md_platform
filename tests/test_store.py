@@ -150,9 +150,9 @@ def test_adjust_prices_known_split() -> None:
     )
 
     adjusted = adjust_prices(prices, actions)
-    assert adjusted["adj_close"].to_list() == [125.0, 129.0, 132.0]
-    assert adjusted["adj_open"].to_list() == [125.0, 127.0, 130.0]
-    assert adjusted["adj_volume"].to_list() == [40_000_000.0, 40_000_000.0, 42_000_000.0]
+    assert adjusted["split_adj_close"].to_list() == [125.0, 129.0, 132.0]
+    assert adjusted["split_adj_open"].to_list() == [125.0, 127.0, 130.0]
+    assert adjusted["split_adj_volume"].to_list() == [40_000_000.0, 40_000_000.0, 42_000_000.0]
 
 
 def test_adjust_prices_compounds_splits_and_ignores_dividends() -> None:
@@ -176,13 +176,13 @@ def test_adjust_prices_compounds_splits_and_ignores_dividends() -> None:
         }
     )
     adjusted = adjust_prices(prices, actions)
-    assert adjusted["adj_close"].to_list() == [
+    assert adjusted["split_adj_close"].to_list() == [
         pytest.approx(100 / 6),
         pytest.approx(100 / 3),
         100.0,
         50.0,
     ]
-    assert adjusted["adj_volume"].to_list() == [60.0, 30.0, 10.0, 20.0]
+    assert adjusted["split_adj_volume"].to_list() == [60.0, 30.0, 10.0, 20.0]
 
 
 def test_upsert_is_idempotent(tmp_path: Path) -> None:
@@ -202,6 +202,68 @@ def test_upsert_is_idempotent(tmp_path: Path) -> None:
         )
         store.upsert_df("securities", df, ["security_id"])
         store.upsert_df("securities", df, ["security_id"])
-
         res = store.query_pl("SELECT * FROM securities")
         assert res.height == 1
+
+
+def test_upsert_logs_dropped_duplicate_keys(tmp_path: Path) -> None:
+    with MarketDataStore(tmp_path / "duplicates.duckdb") as store:
+        store.init_schema()
+        duplicate = pl.DataFrame(
+            {
+                "security_id": ["SEC_1", "SEC_1"],
+                "date": [date(2024, 1, 2), date(2024, 1, 2)],
+                "open": [10.0, 10.0],
+                "high": [11.0, 11.0],
+                "low": [9.0, 9.0],
+                "close": [10.0, 10.5],
+                "volume": [100.0, 100.0],
+                "adj_close": [None, None],
+                "source": ["csv", "csv"],
+                "ingested_at": [datetime(2024, 1, 3, tzinfo=UTC)] * 2,
+            },
+            schema_overrides={"adj_close": pl.Float64},
+        )
+        assert store.upsert_df("prices_daily", duplicate, ["security_id", "date"]) == 1
+        logged = store.query_pl(
+            "SELECT rule_name, offending_key FROM quality_log WHERE rule_name = ?",
+            ["duplicate_key_dropped"],
+        )
+        assert logged.height == 1
+        assert logged["offending_key"][0] == "SEC_1|2024-01-02"
+
+
+def test_adjust_prices_preserves_vendor_adjusted_close() -> None:
+    prices = pl.DataFrame(
+        {
+            "security_id": ["A"],
+            "date": [date(2020, 1, 1)],
+            "open": [100.0], "high": [101.0], "low": [99.0], "close": [100.0],
+            "volume": [10.0], "adj_close": [97.5],
+        }
+    )
+    actions = pl.DataFrame(
+        {
+            "security_id": ["A"], "action_type": ["split"],
+            "ex_date": [date(2021, 1, 1)], "value": [2.0],
+        }
+    )
+    adjusted = adjust_prices(prices, actions)
+    assert adjusted["adj_close"].to_list() == [97.5]
+    assert adjusted["split_adj_close"].to_list() == [50.0]
+
+
+@pytest.mark.parametrize("factor", [0.0, -2.0, float("inf"), float("nan")])
+def test_adjust_prices_rejects_invalid_split_factor(factor: float) -> None:
+    prices = pl.DataFrame(
+        {"security_id": ["A"], "date": [date(2020, 1, 1)], "open": [1.0], "high": [1.0],
+         "low": [1.0], "close": [1.0], "volume": [1.0]}
+    )
+    actions = pl.DataFrame(
+        {
+            "security_id": ["A"], "action_type": ["split"],
+            "ex_date": [date(2021, 1, 1)], "value": [factor],
+        }
+    )
+    with pytest.raises(ValueError, match="split action values"):
+        adjust_prices(prices, actions)

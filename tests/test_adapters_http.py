@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime
 
 import httpx
 import pytest
@@ -81,6 +81,7 @@ def test_tiingo_pagination_and_429_backoff(monkeypatch) -> None:
     assert result.data.height == 3
     assert result.data["security_id"].to_list() == ["SEC_AAPL", "SEC_AAPL", "SEC_AAPL"]
     assert result.data["close"].to_list() == [101.0, 102.0, 103.0]
+    assert result.data["ingested_at"][0] == datetime(2024, 1, 2, 23, 59, 59, 999999, tzinfo=UTC)
 
 
 def test_tiingo_requires_api_key(monkeypatch) -> None:
@@ -95,25 +96,17 @@ def test_fred_adapter_release_timestamps_and_missing_value_logged(monkeypatch) -
     cfg = MarketDataConfig()
 
     def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path.endswith("/series/release"):
-            return httpx.Response(200, json={"releases": [{"id": 10}]})
-        if path.endswith("/release/dates"):
-            return httpx.Response(
-                200,
-                json={"release_dates": [{"date": "2024-02-13"}]},
-            )
-        if path.endswith("/series/observations"):
-            return httpx.Response(
-                200,
-                json={
-                    "observations": [
-                        {"date": "2024-01-01", "value": "308.4", "realtime_start": "2024-02-13"},
-                        {"date": "2024-02-01", "value": ".", "realtime_start": "2024-03-12"},
-                    ]
-                },
-            )
-        raise AssertionError(f"Unexpected URL: {request.url}")
+        assert request.url.path.endswith("/series/observations")
+        assert request.url.params.get("output_type") == "4"
+        return httpx.Response(
+            200,
+            json={
+                "observations": [
+                    {"date": "2024-01-01", "value": "308.4", "realtime_start": "2024-02-13"},
+                    {"date": "2024-02-01", "value": ".", "realtime_start": "2024-03-12"},
+                ]
+            },
+        )
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     adapter = FredAdapter(cfg, client=client)
@@ -122,7 +115,7 @@ def test_fred_adapter_release_timestamps_and_missing_value_logged(monkeypatch) -
     assert result.table_name == "macro_series"
     assert result.data.height == 1
     assert result.data["value"].to_list() == [308.4]
-    assert result.data["released_at"][0].date() == date(2024, 2, 13)
+    assert result.data["released_at"][0].isoformat() == "2024-02-13T23:59:59+00:00"
     assert result.report.rows_invalid == 1
     assert result.report.issues[0].rule_name == "fred_missing_value"
 
@@ -134,23 +127,24 @@ def test_fred_requires_api_key(monkeypatch) -> None:
         adapter.fetch(["CPIAUCSL"])
 
 
-def test_fred_release_schedule_uses_1330_utc_boundary(monkeypatch) -> None:
+def test_fred_requests_initial_release_vintage(monkeypatch) -> None:
     monkeypatch.setenv("FRED_API_KEY", "secret-fred-key")
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/series/release"):
-            return httpx.Response(200, json={"releases": [{"id": 10}]})
-        if request.url.path.endswith("/release/dates"):
-            return httpx.Response(200, json={"release_dates": [{"date": "2024-02-13"}]})
+        assert request.url.params.get("output_type") == "4"
         return httpx.Response(
             200,
-            json={"observations": [{"date": "2024-02-01", "value": "1.0"}]},
+            json={
+                "observations": [
+                    {"date": "2024-01-01", "value": "1.0", "realtime_start": "2024-02-14"}
+                ]
+            },
         )
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     result = FredAdapter(MarketDataConfig(), client=client).fetch(["SERIES"])
     released_at = result.data["released_at"][0]
-    assert released_at.isoformat() == "2024-02-13T13:30:00+00:00"
+    assert released_at.isoformat() == "2024-02-14T23:59:59+00:00"
 
 
 def test_fred_fallback_uses_realtime_start_end_of_day(monkeypatch) -> None:
@@ -177,22 +171,21 @@ def test_fred_fallback_uses_observation_date_end_of_day(monkeypatch) -> None:
     monkeypatch.setenv("FRED_API_KEY", "secret-fred-key")
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/series/release"):
-            return httpx.Response(200, json={"releases": []})
         return httpx.Response(
             200, json={"observations": [{"date": "2024-02-01", "value": "1.0"}]}
         )
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     result = FredAdapter(MarketDataConfig(), client=client).fetch(["SERIES"])
-    assert result.data["released_at"][0].isoformat() == "2024-02-01T23:59:59+00:00"
+    assert result.data.is_empty()
+    assert result.report.issues[0].rule_name == "fred_missing_vintage_date"
 
 
 def test_http_errors_do_not_expose_query_secrets(monkeypatch) -> None:
     monkeypatch.setenv("FRED_API_KEY", "secret-fred-key")
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/series/release"):
+        if request.url.path.endswith("/series/observations"):
             return httpx.Response(403, json={"error": "denied"})
         raise AssertionError(f"Unexpected URL path: {request.url.path}")
 

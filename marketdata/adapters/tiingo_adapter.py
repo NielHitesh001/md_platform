@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
+from datetime import time as dt_time
 from typing import Any
 
 import httpx
@@ -63,7 +64,13 @@ class TiingoAdapter(BaseAdapter):
             "Content-Type": "application/json",
             "Authorization": f"Token {token}",
         }
-        now_utc = ingested_at or datetime.now(UTC)
+        explicit_ingested_at = (
+            ingested_at.astimezone(UTC)
+            if ingested_at is not None and ingested_at.tzinfo is not None
+            else ingested_at.replace(tzinfo=UTC)
+            if ingested_at is not None
+            else None
+        )
         rows: list[dict[str, Any]] = []
         issues: list[QualityIssue] = []
         rows_read = 0
@@ -102,6 +109,9 @@ class TiingoAdapter(BaseAdapter):
                             bar_date = datetime.fromisoformat(
                                 str(item["date"]).replace("Z", "+00:00")
                             ).date()
+                            available_at = explicit_ingested_at or datetime.combine(
+                                bar_date, dt_time(23, 59, 59, 999999), tzinfo=UTC
+                            )
                             rows.append(
                                 {
                                     "security_id": sec_id,
@@ -117,7 +127,7 @@ class TiingoAdapter(BaseAdapter):
                                         else None
                                     ),
                                     "source": self.source_name,
-                                    "ingested_at": now_utc,
+                                    "ingested_at": available_at,
                                 }
                             )
                         except (KeyError, TypeError, ValueError) as exc:

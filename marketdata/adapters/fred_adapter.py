@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
+from datetime import time as dt_time
 from typing import Any
 
 import httpx
@@ -23,11 +24,10 @@ MACRO_SCHEMA: dict[str, pl.DataType] = {
 }
 
 
-def _parse_release_ts(raw_ts: str) -> datetime:
-    dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
+def _vintage_end_of_day(raw_date: str) -> datetime:
+    """Conservatively model a vintage as available only after its date ends."""
+    vintage = date.fromisoformat(raw_date)
+    return datetime.combine(vintage, dt_time(23, 59, 59), tzinfo=UTC)
 
 
 class FredAdapter(BaseAdapter):
@@ -45,45 +45,6 @@ class FredAdapter(BaseAdapter):
         self.config = config or MarketDataConfig()
         self._client = client
         self._sleep_fn = sleep_fn
-
-    def _fetch_release_dates(
-        self,
-        client: httpx.Client,
-        series_id: str,
-        api_key: str,
-    ) -> list[datetime]:
-        """Fetch release timestamps for ``series_id`` if provided by FRED."""
-        rel_resp = get_with_retry(
-            client,
-            f"{self.config.fred_base_url}/series/release",
-            params={"series_id": series_id, "api_key": api_key, "file_type": "json"},
-            max_retries=self.config.max_retries,
-            backoff_base_seconds=self.config.backoff_base_seconds,
-            sleep_fn=self._sleep_fn,
-        )
-        releases = rel_resp.json().get("releases", [])
-        if not releases:
-            return []
-
-        release_id = releases[0].get("id")
-        if release_id is None:
-            return []
-
-        dates_resp = get_with_retry(
-            client,
-            f"{self.config.fred_base_url}/release/dates",
-            params={"release_id": release_id, "api_key": api_key, "file_type": "json"},
-            max_retries=self.config.max_retries,
-            backoff_base_seconds=self.config.backoff_base_seconds,
-            sleep_fn=self._sleep_fn,
-        )
-        raw_dates = dates_resp.json().get("release_dates", [])
-        parsed: list[datetime] = []
-        for entry in raw_dates:
-            if "date" in entry:
-                d = date.fromisoformat(str(entry["date"]))
-                parsed.append(datetime(d.year, d.month, d.day, 13, 30, tzinfo=UTC))
-        return sorted(parsed)
 
     def fetch(
         self,
@@ -105,11 +66,12 @@ class FredAdapter(BaseAdapter):
         client = self._client or httpx.Client(timeout=30.0)
         try:
             for series_id in series_ids:
-                release_timestamps = self._fetch_release_dates(client, series_id, api_key)
                 params: dict[str, Any] = {
                     "series_id": series_id,
                     "api_key": api_key,
                     "file_type": "json",
+                    # FRED output type 4 returns each observation's initial release vintage.
+                    "output_type": 4,
                 }
                 if observation_start is not None:
                     params["observation_start"] = observation_start.isoformat()
@@ -143,25 +105,18 @@ class FredAdapter(BaseAdapter):
                     try:
                         obs_date = date.fromisoformat(obs_date_str)
                         value = float(val_str)
-                        if obs.get("released_at"):
-                            released_at = _parse_release_ts(str(obs["released_at"]))
-                        elif release_timestamps:
-                            # First release timestamp on or after observation_date
-                            matching = [
-                                ts for ts in release_timestamps if ts.date() >= obs_date
-                            ]
-                            released_at = (
-                                matching[0] if matching else release_timestamps[-1]
+                        vintage_date = obs.get("realtime_start")
+                        if not vintage_date:
+                            issues.append(
+                                QualityIssue(
+                                    table_name="macro_series",
+                                    rule_name="fred_missing_vintage_date",
+                                    offending_key=f"{series_id}|{obs_date_str}",
+                                    reason="FRED initial-release response omitted realtime_start",
+                                )
                             )
-                        elif obs.get("realtime_start"):
-                            rt = date.fromisoformat(str(obs["realtime_start"]))
-                            released_at = datetime(
-                                rt.year, rt.month, rt.day, 23, 59, 59, tzinfo=UTC
-                            )
-                        else:
-                            released_at = datetime(
-                                obs_date.year, obs_date.month, obs_date.day, 23, 59, 59, tzinfo=UTC
-                            )
+                            continue
+                        released_at = _vintage_end_of_day(str(vintage_date))
                         rows.append(
                             {
                                 "series_id": series_id,

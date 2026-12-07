@@ -20,6 +20,12 @@ Hot-symbol migration copies the current envelope and book to the target fast lan
 
 S3 object paths include a generated run ID and a sink-wide object sequence. Retries within one upload reuse the same key, while repeated local segment IDs from separate partitions or restarts receive distinct keys. The runtime config requires a byte-rate burst large enough for its 64-envelope maximum segment. Archive agents also flush a partial segment after one second of age. The hot-store tee and regulatory audit wrapper now update local state only after the downstream sink confirms success, avoiding duplicate records when the upload is retried.
 
+## Point-in-time data follow-up
+
+FRED observations request `output_type=4` (initial release only) and use the returned `realtime_start` vintage date. FRED provides a date rather than an intraday publication timestamp for this response, so the adapter conservatively assigns 23:59:59 UTC on that date; rows with no vintage date are skipped and logged instead of being assigned the observation date or a guessed release schedule. This is a date-level PIT guarantee, not an exact release-time guarantee. See the [FRED observations API documentation](https://fred.stlouisfed.org/docs/api/fred/series_observations.html).
+
+Daily CSV and Tiingo bars default `ingested_at` to 23:59:59.999999 UTC on the bar date, making historical backfills visible from the next UTC day. Callers can override this with an explicit timestamp, which is normalized to UTC. Price quality checks reject non-finite OHLCV values. Split-derived prices use `split_adj_*` names and split factors must be finite and positive, preserving any vendor-provided `adj_close`. Upserts still keep the last duplicate row, but now atomically record each dropped duplicate key and count in `quality_log`.
+
 ## Toolchain
 
 | Item | Baseline/final environment |
@@ -54,7 +60,7 @@ The workflow triggers on both `push` and `pull_request`. This report has no host
 | `test_os_affinity.cpp` | NOT PRESENT | PARTIALLY VERIFIED | Compiles on macOS, whose validation-only branch does not assert OS affinity. Linux test pins a worker, performs work, then reads back the mask inside that thread; hosted execution pending. |
 | `test_shutdown_deadline.cpp` | NOT PRESENT | PASS | Child process blocks indefinitely; test asserts exit code 6, the queued/unflushed-data-loss warning, and 100 ms–2 s elapsed time. |
 | `python3 cpp/scripts/package_release.py` | PASS | PASS | final manifest includes 39 staged files; package output checked twice for deterministic hash |
-| `uv run pytest -v` | PASS (21) | PASS (27 passed, 2 skipped) | Live Tiingo/FRED tests are skipped because credentials were not supplied; other tests cover adapter retry/redaction, FRED boundary, split, and idempotence behavior. |
+| `uv run pytest -v` | PASS (21) | Pending Phase 5 rerun | Live Tiingo/FRED tests are skipped because credentials were not supplied. |
 | `uv run ruff check .` | FAIL (5 E501) | PASS | all checks passed |
 | `uv run marketdata init` | PASS | PASS | local DuckDB initialization |
 | `uv run marketdata ingest --source csv --file tests/fixtures/prices_sample.csv` | PASS | PASS | local CSV path; no live API credentials involved |
@@ -76,6 +82,6 @@ The workflow triggers on both `push` and `pull_request`. This report has no host
 - Allocation counting now passes for warmed SPSC push/pop, envelope construction, and partition fan-out. This does not cover every adapter, recovery, runtime, or library path; broader zero-allocation behavior is unverified.
 - The local macOS allocation test counts global C++ allocation operators only. The Linux build adds GNU ld wrappers for `malloc`, `calloc`, `realloc`, and `free`; that Linux instrumentation is configured for CI and awaits hosted execution.
 - `force_exit_timeout_ms` is enforced with a process-level watchdog. A blocked shutdown exits abruptly with code 6; this does not guarantee persistence of queued data.
-- FRED release timestamp fallback tests verify current heuristics, not actual vintage publication availability.
+- FRED vintage dates have date-level, conservative end-of-day precision; exact intraday publication times are not supplied by the selected response format.
 - No dependency was added. `pyproject.toml` remains aligned to the existing C++ platform release version `1.0.0`.
 

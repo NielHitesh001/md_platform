@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 from marketdata.adapters import CsvAdapter
@@ -50,3 +51,19 @@ def test_csv_ingest_is_idempotent_and_logs_failures(tmp_path: Path) -> None:
         qlog = store.query_pl("SELECT * FROM quality_log")
         assert qlog.height >= 1
         assert qlog["rule_name"][0] == "csv_row_parse"
+
+
+def test_historical_backfill_is_available_by_bar_date(tmp_path: Path) -> None:
+    csv_path = tmp_path / "backfill.csv"
+    csv_path.write_text(
+        "security_id,date,open,high,low,close,volume\n"
+        "SEC_OLD,2020-06-30,10,11,9,10.5,100\n",
+        encoding="utf-8",
+    )
+    result = CsvAdapter().fetch(csv_path, table_name="prices_daily")
+    with MarketDataStore(tmp_path / "pit.duckdb") as store:
+        store.init_schema()
+        store.upsert_df("prices_daily", result.data, result.key_columns)
+        visible = store.as_of("prices_daily", datetime(2020, 7, 1, tzinfo=UTC))
+        assert visible.height == 1
+        assert visible["security_id"][0] == "SEC_OLD"

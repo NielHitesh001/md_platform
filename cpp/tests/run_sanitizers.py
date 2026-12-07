@@ -103,8 +103,11 @@ def run_thread_sanitized_runtime(binary: Path, root: Path) -> None:
         if not any("md_platform_archive_events_consumed_total" in line and not line.endswith(" 0")
                    for line in metrics.splitlines()):
             raise RuntimeError("Runtime did not consume archive events")
-        if not any(line.startswith("md_platform_archive_push_failures_total") and line.endswith(" 0")
-                   for line in metrics.splitlines()):
+        if not any(
+            line.startswith("md_platform_archive_push_failures_total")
+            and line.endswith(" 0")
+            for line in metrics.splitlines()
+        ):
             raise RuntimeError("Runtime reported archive ring push failures")
         ready = read_url(f"http://127.0.0.1:{metrics_port}/readyz")
         if '"ready":true' not in ready:
@@ -115,7 +118,9 @@ def run_thread_sanitized_runtime(binary: Path, root: Path) -> None:
         if "WARNING: ThreadSanitizer" in output:
             raise RuntimeError("ThreadSanitizer reported a runtime race")
         if proc.returncode != 0 or "events unflushed" not in output:
-            raise RuntimeError("Runtime did not report clean shutdown with unflushed archival events")
+            raise RuntimeError(
+                "Runtime did not report clean shutdown with unflushed archival events"
+            )
         if "tcp_exchange_replay=not-live" not in output:
             raise RuntimeError(
                 "Runtime startup did not disclose that TCP exchange replay is not live"

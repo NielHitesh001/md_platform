@@ -69,7 +69,24 @@ class MarketDataStore:
         if df.is_empty():
             return 0
 
+        key_columns = tuple(key_columns)
         deduped = df.unique(subset=list(key_columns), keep="last", maintain_order=True)
+        duplicate_keys = (
+            df.group_by(list(key_columns))
+            .len()
+            .filter(pl.col("len") > 1)
+            .iter_rows(named=True)
+        )
+        duplicate_records = [
+            (
+                table_name,
+                "duplicate_key_dropped",
+                "|".join(str(row[column]) for column in key_columns),
+                f"dropped {row['len'] - 1} duplicate row(s) during upsert",
+                datetime.now(UTC),
+            )
+            for row in duplicate_keys
+        ]
         cols = [
             row[1] for row in self.conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()
         ]
@@ -88,6 +105,15 @@ class MarketDataStore:
             self.conn.execute(
                 f"INSERT INTO {table_name} ({col_list}) SELECT {col_list} FROM {view_name}"
             )
+            if duplicate_records:
+                self.conn.executemany(
+                    """
+                    INSERT INTO quality_log
+                        (table_name, rule_name, offending_key, reason, logged_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    duplicate_records,
+                )
             self.conn.execute("COMMIT")
         except Exception:
             self.conn.execute("ROLLBACK")

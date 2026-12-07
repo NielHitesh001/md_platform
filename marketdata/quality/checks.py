@@ -70,6 +70,11 @@ def check_positive_prices_and_volume(prices_df: pl.DataFrame) -> list[QualityIss
         | (pl.col("low") <= 0)
         | (pl.col("close") <= 0)
         | (pl.col("volume") < 0)
+        | (~pl.col("open").is_finite())
+        | (~pl.col("high").is_finite())
+        | (~pl.col("low").is_finite())
+        | (~pl.col("close").is_finite())
+        | (~pl.col("volume").is_finite())
     )
     return [
         QualityIssue(
@@ -143,9 +148,9 @@ def check_unexplained_moves(
 
     adjusted = adjust_prices(prices_df, actions_df).sort(["security_id", "date"])
     with_ret = adjusted.with_columns(
-        pl.col("adj_close").shift(1).over("security_id").alias("_prev_adj_close")
+        pl.col("split_adj_close").shift(1).over("security_id").alias("_prev_adj_close")
     ).with_columns(
-        ((pl.col("adj_close") / pl.col("_prev_adj_close")) - 1.0).abs().alias("_abs_ret")
+        ((pl.col("split_adj_close") / pl.col("_prev_adj_close")) - 1.0).abs().alias("_abs_ret")
     )
 
     action_keys = set()

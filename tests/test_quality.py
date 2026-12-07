@@ -98,6 +98,18 @@ def test_non_positive_prices_and_negative_volume_triggered() -> None:
     assert {i.rule_name for i in issues} == {"non_positive_price_or_negative_volume"}
 
 
+def test_non_finite_prices_and_volume_are_rejected() -> None:
+    df = _base_prices([
+        {"security_id": "NAN", "date": date(2024, 1, 2), "open": float("nan"),
+         "high": 11.0, "low": 9.0, "close": 10.0, "volume": 100.0},
+        {"security_id": "INF", "date": date(2024, 1, 2), "open": 10.0,
+         "high": float("inf"), "low": 9.0, "close": 10.0, "volume": 100.0},
+    ])
+    issues = check_positive_prices_and_volume(df)
+    assert len(issues) == 2
+    assert {issue.offending_key.split("|")[0] for issue in issues} == {"NAN", "INF"}
+
+
 def test_calendar_gaps_triggered() -> None:
     # 2024-01-02 (Tue), skip 2024-01-03 (Wed), 2024-01-04 (Thu) on XNYS
     df = _base_prices(
