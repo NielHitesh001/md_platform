@@ -539,9 +539,14 @@ int main(int argc, char** argv) {
                     (void)ingestor->poll_moldudp64_batch(64, *itch, now_ns);
                     ingestor->sync_udp_stats(*udp_rx);
                     platform->poll_archival(now_ns);
+                    const auto dist_now_ns = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
                     for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
                         platform->poll_distribution(
-                            p, now_ns, [](const md::hotpath::CanonicalEnvelope&) noexcept {});
+                            p, dist_now_ns,
+                            [](const md::hotpath::CanonicalEnvelope&) noexcept {});
                     }
                     unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
                                            std::memory_order_release);

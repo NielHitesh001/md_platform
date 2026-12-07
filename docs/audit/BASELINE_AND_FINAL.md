@@ -26,6 +26,10 @@ FRED observations request `output_type=4` (initial release only) and use the ret
 
 Daily CSV and Tiingo bars default `ingested_at` to 23:59:59.999999 UTC on the bar date, making historical backfills visible from the next UTC day. Callers can override this with an explicit timestamp, which is normalized to UTC. Price quality checks reject non-finite OHLCV values. Split-derived prices use `split_adj_*` names and split factors must be finite and positive, preserving any vendor-provided `adj_close`. Upserts still keep the last duplicate row, but now atomically record each dropped duplicate key and count in `quality_log`.
 
+## Clock and latency telemetry follow-up
+
+Live UDP receive stamps now use the local `steady_clock` nanosecond domain instead of a synthetic incrementing counter, and distribution latency samples use a timestamp taken after ingestion. The runtime records only end-to-end local receive-to-distribution latency: intermediate per-event hop timestamps are not propagated and exchange timestamps are not assumed to share the local monotonic clock. The RTS 25 audit hook remains explicitly proof-of-concept and non-compliance-grade; without a verified PTP mapping, its clock drift fields are diagnostic placeholders and cannot establish regulatory clock compliance.
+
 ## Toolchain
 
 | Item | Baseline/final environment |

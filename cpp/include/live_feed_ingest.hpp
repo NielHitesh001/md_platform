@@ -278,7 +278,10 @@ public:
             .data = buf,
             .size = static_cast<std::size_t>(n),
             .line_flag = line_flag_,
-            .nic_ingest_ts_ns = ++synthetic_nic_ts_ns_,
+            .nic_ingest_ts_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count()),
         };
         return true;
     }
@@ -351,7 +354,6 @@ private:
     std::uint32_t last_os_ovfl_{0};
 #endif
     std::uint64_t recv_error_count_{0};
-    std::uint64_t synthetic_nic_ts_ns_{1'000'000'000ULL};
 };
 
 // Configurable deterministic packet-loss, burst-loss, reorder, and duplication profile.

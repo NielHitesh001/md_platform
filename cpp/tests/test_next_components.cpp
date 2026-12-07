@@ -48,7 +48,11 @@ int main() {
 
     MultiHopLatencyTracker hops;
     hops.record_hops(1'000, 2'000, 4'000, 9'000);
-    assert(hops.wire_to_fh().count() == 1);
+    assert(hops.wire_to_fh().count() == 0);
+    assert(hops.fh_to_tp().count() == 0);
+    assert(hops.tp_to_dist().count() == 0);
+    assert(hops.end_to_end().count() == 1);
+    assert(hops.end_to_end().bucket(2) == 1);
     assert(hops.end_to_end().count() == 1);
 
     AlertCounters alerts;

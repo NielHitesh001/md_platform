@@ -95,6 +95,8 @@ void test_regulatory_audit_cold_path_isolation() {
     // Events archived: 1, 2, GapNotice(4), 4(stale), 4(recovered) = 5
     const auto& st = audit_hook.stats();
     assert(st.total_records == 5);
+    // Diagnostic arithmetic only: exchange/local clocks are not PTP-aligned,
+    // so these values do not represent compliance-grade clock drift.
     assert(st.clock_drift_violations == 1);
     assert(st.max_observed_skew_ns == 200'000ULL);
     assert(st.stale_events >= 2);

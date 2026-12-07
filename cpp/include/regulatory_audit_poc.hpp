@@ -18,7 +18,10 @@ struct Rts25AuditStats {
     std::uint64_t max_observed_skew_ns{0};
 };
 
-// Proof-of-concept MiFID II RTS 25 / CAT regulatory audit hook.
+// Non-compliance-grade proof-of-concept audit hook. The runtime currently
+// carries exchange and CLOCK_MONOTONIC timestamps without a verified PTP
+// mapping; clock_drift_violations/max_observed_skew_ns are diagnostic only and
+// must not be used to claim RTS 25 or CAT clock compliance.
 // Zero dynamic allocation, strictly off the real-time path.
 template <std::size_t MaxLedgerEntries = 1024>
 class Rts25ClockAuditHook final : public IRegulatoryAuditHook {

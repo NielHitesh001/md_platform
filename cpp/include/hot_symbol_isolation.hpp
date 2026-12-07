@@ -9,23 +9,19 @@
 
 namespace md::hotpath {
 
-// Multi-hop hardware-timestamped latency observability.
-// Tracks wire->FH, FH->TP, and TP->Dist hops using PTP nanosecond timestamps.
+// Latency observability for timestamps known to share a local monotonic clock.
+// Exchange timestamps are deliberately excluded: the runtime has no verified
+// PTP mapping between exchange time and the local CLOCK_MONOTONIC domain.
 class MultiHopLatencyTracker {
 public:
     void record_hops(std::uint64_t exchange_ts_ns,
                      std::uint64_t fh_ingest_ts_ns,
                      std::uint64_t tp_ingest_ts_ns,
                      std::uint64_t dist_emit_ts_ns) noexcept {
-        if (fh_ingest_ts_ns >= exchange_ts_ns) {
-            wire_to_fh_.record(fh_ingest_ts_ns - exchange_ts_ns);
-        }
-        if (tp_ingest_ts_ns >= fh_ingest_ts_ns) {
-            fh_to_tp_.record(tp_ingest_ts_ns - fh_ingest_ts_ns);
-        }
-        if (dist_emit_ts_ns >= tp_ingest_ts_ns) {
-            tp_to_dist_.record(dist_emit_ts_ns - tp_ingest_ts_ns);
-        }
+        (void)exchange_ts_ns;
+        (void)tp_ingest_ts_ns;
+        // Only end-to-end local receive-to-distribution latency is currently
+        // measured. Intermediate hop timestamps are not propagated per event.
         if (dist_emit_ts_ns >= fh_ingest_ts_ns) {
             end_to_end_.record(dist_emit_ts_ns - fh_ingest_ts_ns);
         }
