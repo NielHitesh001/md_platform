@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <chrono>
+#include <unistd.h>
 
 namespace md::archive {
 
@@ -21,6 +23,7 @@ struct S3SinkConfig {
     std::array<char, 64> bucket{"md-archive"};
     std::array<char, 64> prefix{"segments/v1"};
     std::array<char, 32> region{"us-east-1"};
+    std::array<char, 32> run_id{};
     std::uint32_t max_retries{3};
     std::uint64_t initial_backoff_ns{50'000'000ULL};
     std::uint64_t max_backoff_ns{2'000'000'000ULL};
@@ -62,17 +65,30 @@ public:
     S3ObjectSink(IS3Transport& transport,
                  IBackoffPolicy& backoff,
                  S3SinkConfig config = {}) noexcept
-        : transport_(transport), backoff_(backoff), config_(config) {}
+        : transport_(transport), backoff_(backoff), config_(config) {
+        if (config_.run_id[0] == '\0') {
+            const auto epoch_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
+            std::snprintf(config_.run_id.data(), config_.run_id.size(), "%llx-%x",
+                          static_cast<unsigned long long>(epoch_ns),
+                          static_cast<unsigned int>(::getpid()));
+        }
+    }
 
     bool put_segment(std::uint64_t segment_id,
                      const std::byte* data,
                      std::size_t size_bytes) noexcept override {
         std::array<char, 192> key_buf{};
+        const auto object_id = next_object_id_.fetch_add(1, std::memory_order_relaxed);
+        (void)segment_id;
         std::snprintf(key_buf.data(),
                       key_buf.size(),
-                      "%s/segment_%012llu.mdseg",
+                      "%s/%s/segment_%012llu.mdseg",
                       config_.prefix.data(),
-                      static_cast<unsigned long long>(segment_id));
+                      config_.run_id.data(),
+                      static_cast<unsigned long long>(object_id));
 
         std::uint64_t delay_ns = config_.initial_backoff_ns;
         for (std::uint32_t attempt = 0; attempt <= config_.max_retries; ++attempt) {
@@ -109,6 +125,7 @@ private:
     IBackoffPolicy& backoff_;
     S3SinkConfig config_;
     S3SinkMetrics metrics_{};
+    std::atomic<std::uint64_t> next_object_id_{1};
 };
 
 }  // namespace md::archive

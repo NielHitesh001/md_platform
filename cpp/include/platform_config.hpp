@@ -16,6 +16,8 @@
 
 namespace md::config {
 
+inline constexpr std::uint64_t kRuntimeArchiveMaxSegmentEvents = 64;
+
 enum class ConfigError : std::uint8_t {
     None = 0,
     InvalidVenueId = 1,
@@ -62,7 +64,7 @@ enum class ConfigError : std::uint8_t {
         case ConfigError::DangerousPartitionCount:
             return "shared_partitions and fast_lane_partitions must each be <= 64";
         case ConfigError::DangerousRateLimit:
-            return "archive_max_bytes_per_sec must be >= sizeof(CanonicalEnvelope) and iops <= 10_000_000";
+            return "archive_max_bytes_per_sec must cover a full runtime segment and iops <= 10_000_000";
         case ConfigError::InvalidS3Config:
             return "s3_bucket and s3_prefix must be non-empty and s3_max_retries <= 16";
         case ConfigError::AffinityBindingFailed:
@@ -165,7 +167,8 @@ struct PlatformConfig {
         if (archive_max_bytes_per_sec == 0 || archive_max_iops_per_sec == 0) {
             return fail(ConfigError::InvalidRateLimit);
         }
-        if (archive_max_bytes_per_sec < sizeof(md::hotpath::CanonicalEnvelope) ||
+        if (archive_max_bytes_per_sec <
+                kRuntimeArchiveMaxSegmentEvents * sizeof(md::hotpath::CanonicalEnvelope) ||
             archive_max_iops_per_sec > 10'000'000ULL) {
             return fail(ConfigError::DangerousRateLimit);
         }

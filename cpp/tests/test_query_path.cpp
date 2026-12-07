@@ -24,6 +24,14 @@ public:
     std::size_t bytes{0};
 };
 
+class FailOnceSink final : public IObjectSink {
+public:
+    bool put_segment(std::uint64_t, const std::byte*, std::size_t) noexcept override {
+        return calls++ > 0;
+    }
+    std::uint64_t calls{0};
+};
+
 class MockReplay final : public IReplayClient {
 public:
     bool request_replay(const ReplayRequest&) noexcept override { return true; }
@@ -147,10 +155,22 @@ void test_snapshot_and_hot_plus_deep_history() {
     assert(trunc_res.truncated);
 }
 
+void test_tee_sink_does_not_duplicate_failed_segments() {
+    HotTickStore<8> hot_store;
+    FailOnceSink downstream;
+    HotStoreTeeSink<8> tee(hot_store, downstream);
+    const auto env = make_tick(7, 1, 100, 1'000);
+    assert(!tee.put_segment(1, reinterpret_cast<const std::byte*>(&env), sizeof(env)));
+    assert(hot_store.total_appended() == 0);
+    assert(tee.put_segment(1, reinterpret_cast<const std::byte*>(&env), sizeof(env)));
+    assert(hot_store.total_appended() == 1);
+}
+
 }  // namespace
 
 int main() {
     test_snapshot_and_hot_plus_deep_history();
+    test_tee_sink_does_not_duplicate_failed_segments();
     std::cout << "All C++20 query-path checks passed!\n";
     return 0;
 }

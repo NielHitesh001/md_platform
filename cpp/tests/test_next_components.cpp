@@ -94,6 +94,17 @@ int main() {
     assert(agent.try_flush(2'000'002'000ULL));
     assert(agent.telemetry().segments_flushed == 3);
 
+    SpscRingBuffer<CanonicalEnvelope, 8> sparse_ring;
+    MockObjectSink sparse_sink;
+    BackgroundUploadAgent<8, 4> sparse_agent(sparse_ring, sparse_sink, 512, 10);
+    CanonicalEnvelope sparse_env{};
+    sparse_env.header.venue_seq = 1;
+    assert(sparse_ring.try_push(sparse_env));
+    sparse_agent.poll_once(10);
+    assert(sparse_sink.put_calls == 0);
+    sparse_agent.poll_once(1'000'000'010ULL);
+    assert(sparse_sink.put_calls == 1);
+
     // 3. Entitlements Cache + Distribution Gateway
     EntitlementsCache<64> ent_cache;
     const EntitlementKey algo_key{

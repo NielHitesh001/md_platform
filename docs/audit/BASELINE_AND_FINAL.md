@@ -16,6 +16,10 @@ Sequence gaps now create a venue-level stale range and replay request with instr
 
 Hot-symbol migration copies the current envelope and book to the target fast lane before routing the triggering event, then completes the route handoff. The conflator ignores an older venue sequence after a newer event. This preserves the book snapshot across the synchronous feed-owner handoff; it does not impose a total order on consumers reading separate partition rings.
 
+## Archive integrity follow-up
+
+S3 object paths include a generated run ID and a sink-wide object sequence. Retries within one upload reuse the same key, while repeated local segment IDs from separate partitions or restarts receive distinct keys. The runtime config requires a byte-rate burst large enough for its 64-envelope maximum segment. Archive agents also flush a partial segment after one second of age. The hot-store tee and regulatory audit wrapper now update local state only after the downstream sink confirms success, avoiding duplicate records when the upload is retried.
+
 ## Toolchain
 
 | Item | Baseline/final environment |

@@ -126,8 +126,10 @@ void test_validation_rejects_invalid_configs() {
         PlatformConfig<4> bad;
         bad.archive_max_bytes_per_sec = 0;
         assert(bad.validate().error == ConfigError::InvalidRateLimit);
-        bad.archive_max_bytes_per_sec = 64;  // Smaller than sizeof(CanonicalEnvelope)
+        bad.archive_max_bytes_per_sec = 64 * sizeof(md::hotpath::CanonicalEnvelope) - 1;
         assert(bad.validate().error == ConfigError::DangerousRateLimit);
+        bad.archive_max_bytes_per_sec = 64 * sizeof(md::hotpath::CanonicalEnvelope);
+        assert(bad.validate().valid);
         bad.archive_max_bytes_per_sec = 10'000'000ULL;
         bad.archive_max_iops_per_sec = 20'000'000ULL;
         assert(bad.validate().error == ConfigError::DangerousRateLimit);

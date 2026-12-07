@@ -161,6 +161,7 @@ public:
     bool put_segment(std::uint64_t segment_id,
                      const std::byte* data,
                      std::size_t size_bytes) noexcept override {
+        if (!downstream_.put_segment(segment_id, data, size_bytes)) return false;
         const std::size_t count = size_bytes / sizeof(md::hotpath::CanonicalEnvelope);
         for (std::size_t i = 0; i < count; ++i) {
             md::hotpath::CanonicalEnvelope env{};
@@ -169,7 +170,7 @@ public:
                         sizeof(md::hotpath::CanonicalEnvelope));
             hot_store_.append(env);
         }
-        return downstream_.put_segment(segment_id, data, size_bytes);
+        return true;
     }
 
 private:
