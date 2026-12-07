@@ -109,5 +109,5 @@ Phase commits group the related findings, with identifiers in each commit messag
 | F13–F15 | `e254e7d` |
 | F16–F19 | `7a92196` |
 | F20 | `4c79b39` |
-| Phase 7 hardening list | Pending commit |
+| Phase 7 hardening list | `b08b439` |
 
