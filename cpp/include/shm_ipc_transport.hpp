@@ -55,16 +55,24 @@ public:
     [[nodiscard]] bool open_named(const char* name, bool create) noexcept {
         close_mapping();
         if (name == nullptr) return false;
-        const int oflag = create ? (O_CREAT | O_RDWR) : O_RDWR;
+        const int oflag = create ? (O_CREAT | O_EXCL | O_RDWR) : O_RDWR;
         const int fd = ::shm_open(name, oflag, 0600);
         if (fd < 0) return false;
         if (create && ::ftruncate(fd, static_cast<off_t>(sizeof(SharedRegion))) < 0) {
             ::close(fd);
+            (void)::shm_unlink(name);
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) < 0 || st.st_size < static_cast<off_t>(sizeof(SharedRegion))) {
+            ::close(fd);
+            if (create) (void)::shm_unlink(name);
             return false;
         }
         void* mem = ::mmap(nullptr, sizeof(SharedRegion), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (mem == MAP_FAILED) {
             ::close(fd);
+            if (create) (void)::shm_unlink(name);
             return false;
         }
         owned_fd_ = fd;
@@ -122,29 +130,53 @@ public:
 
     [[nodiscard]] bool is_connected() const noexcept override { return fd_ >= 0; }
 
-    void set_disconnected() noexcept { fd_ = -1; }
+    void set_disconnected() noexcept {
+        fd_ = -1;
+        clear_partial_frame();
+    }
 
     [[nodiscard]] PublishStatus send_frame(const std::byte* data,
                                            std::size_t size_bytes) noexcept override {
         if (fd_ < 0) return PublishStatus::Disconnected;
-        std::size_t sent = 0;
-        while (sent < size_bytes) {
-            const ssize_t n = ::send(fd_, data + sent, size_bytes - sent, 0);
+        if (partial_offset_ == 0) {
+            partial_data_ = data;
+            partial_size_ = size_bytes;
+        } else if (partial_data_ != data || partial_size_ != size_bytes) {
+            return PublishStatus::Backpressure;
+        }
+        while (partial_offset_ < size_bytes) {
+            int flags = 0;
+#ifdef MSG_NOSIGNAL
+            flags |= MSG_NOSIGNAL;
+#endif
+            const ssize_t n = ::send(fd_, data + partial_offset_, size_bytes - partial_offset_, flags);
             if (n > 0) {
-                sent += static_cast<std::size_t>(n);
+                partial_offset_ += static_cast<std::size_t>(n);
                 continue;
             }
+            if (n < 0 && errno == EINTR) continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 return PublishStatus::Backpressure;
             }
             fd_ = -1;
+            clear_partial_frame();
             return PublishStatus::Disconnected;
         }
+        clear_partial_frame();
         return PublishStatus::Ok;
     }
 
 private:
+    void clear_partial_frame() noexcept {
+        partial_data_ = nullptr;
+        partial_size_ = 0;
+        partial_offset_ = 0;
+    }
+
     int fd_{-1};
+    const std::byte* partial_data_{nullptr};
+    std::size_t partial_size_{0};
+    std::size_t partial_offset_{0};
 };
 
 }  // namespace md::dist

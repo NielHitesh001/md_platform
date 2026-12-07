@@ -16,12 +16,14 @@ namespace {
 class MockWireSender final : public IWireSender {
 public:
     bool connected{true};
+    bool backpressured{false};
     std::uint64_t frames_sent{0};
     std::size_t bytes_sent{0};
 
     bool is_connected() const noexcept override { return connected; }
     PublishStatus send_frame(const std::byte*, std::size_t size_bytes) noexcept override {
         if (!connected) return PublishStatus::Disconnected;
+        if (backpressured) return PublishStatus::Backpressure;
         ++frames_sent;
         bytes_sent += size_bytes;
         return PublishStatus::Ok;
@@ -119,10 +121,26 @@ void test_multi_process_and_multi_host_fanout() {
     assert(bus.metrics().disconnected_skips == 1);
 }
 
+void test_remote_batch_stays_bounded_after_backpressure() {
+    MockWireSender sender;
+    RemoteFrameTransport<2> transport(TransportKind::RdmaRoCE, sender);
+    assert(transport.publish(make_tick(1, 1, 100, 1'000)) == PublishStatus::Ok);
+    sender.backpressured = true;
+    assert(transport.publish(make_tick(1, 2, 101, 2'000)) == PublishStatus::Backpressure);
+    assert(transport.buffered() == 2);
+    assert(transport.publish(make_tick(1, 3, 102, 3'000)) == PublishStatus::Backpressure);
+    assert(transport.buffered() == 2);
+    sender.backpressured = false;
+    assert(transport.flush() == PublishStatus::Ok);
+    assert(transport.buffered() == 0);
+    assert(sender.bytes_sent == 2 * sizeof(CanonicalEnvelope));
+}
+
 }  // namespace
 
 int main() {
     test_multi_process_and_multi_host_fanout();
+    test_remote_batch_stays_bounded_after_backpressure();
     std::cout << "All C++20 distribution transport checks passed!\n";
     return 0;
 }

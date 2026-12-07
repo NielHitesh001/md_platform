@@ -85,6 +85,10 @@ public:
     [[nodiscard]] PublishStatus publish(
         const md::hotpath::CanonicalEnvelope& env) noexcept override {
         if (!sender_.is_connected()) return PublishStatus::Disconnected;
+        if (count_ == BatchCap) {
+            const auto flush_status = flush();
+            if (flush_status != PublishStatus::Ok) return flush_status;
+        }
         batch_[count_++] = env;
         if (count_ == BatchCap) {
             return flush();
