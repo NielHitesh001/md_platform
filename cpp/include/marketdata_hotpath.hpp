@@ -24,6 +24,7 @@ enum class MsgType : std::uint8_t {
     EquityL3 = 1,
     OptionQuote = 2,
     FixedIncomeQuote = 3,
+    EquityL3Replace = 4,
     GapNotice = 250,
     StaleNotice = 251,
 };
@@ -34,6 +35,7 @@ enum MsgFlags : std::uint8_t {
     kFlagLineB = 1 << 1,
     kFlagRecovered = 1 << 2,
     kFlagStale = 1 << 3,
+    kFlagSnapshot = 1 << 4,
 };
 
 // Fixed 48-byte canonical header, naturally aligned, trivially copyable for zero-copy IPC/rings.
@@ -62,6 +64,18 @@ struct alignas(8) EquityL3Payload {
     std::uint8_t side{0};    // 0 = Bid, 1 = Ask
     std::uint8_t action{0};  // 0 = Add, 1 = Modify, 2 = Cancel, 3 = Execute
     std::uint16_t reserved{0};
+};
+
+struct alignas(8) EquityReplacePayload {
+    std::uint64_t order_id{0};
+    std::int64_t previous_price_ns{0};
+    std::uint32_t previous_size{0};
+    std::uint8_t previous_side{0};
+    std::array<std::uint8_t, 3> padding{};
+    std::int64_t price_ns{0};
+    std::uint32_t size{0};
+    std::uint8_t side{0};
+    std::array<std::uint8_t, 3> tail_padding{};
 };
 
 struct alignas(8) OptionQuotePayload {
@@ -195,6 +209,12 @@ public:
         line_b_wins_ = 0;
     }
 
+    void accept_expected(std::uint64_t venue_seq, std::uint8_t line_flag) noexcept {
+        next_seq_ = venue_seq + 1;
+        if (line_flag & kFlagLineA) ++line_a_wins_;
+        if (line_flag & kFlagLineB) ++line_b_wins_;
+    }
+
     [[nodiscard]] ArbResult on_packet(std::uint64_t venue_seq, std::uint8_t line_flag) noexcept {
         if (venue_seq < next_seq_) {
             ++duplicates_discarded_;
@@ -261,6 +281,30 @@ struct OrderBookL2 {
         } else {
             apply_side(asks, ask_levels, p, /*descending=*/false);
         }
+    }
+
+    void apply_equity_replace(const EquityReplacePayload& p) noexcept {
+        EquityL3Payload remove{};
+        remove.price_ns = p.previous_price_ns;
+        remove.size = p.previous_size;
+        remove.side = p.previous_side;
+        remove.action = 2;
+        if (remove.side == 0) apply_side(bids, bid_levels, remove, true);
+        else apply_side(asks, ask_levels, remove, false);
+        EquityL3Payload add{};
+        add.order_id = p.order_id;
+        add.price_ns = p.price_ns;
+        add.size = p.size;
+        add.side = p.side;
+        if (add.side == 0) apply_side(bids, bid_levels, add, true);
+        else apply_side(asks, ask_levels, add, false);
+    }
+
+    void clear() noexcept {
+        bids = {};
+        asks = {};
+        bid_levels = 0;
+        ask_levels = 0;
     }
 
     void apply_top_of_book(std::int64_t bid_px,
@@ -420,6 +464,27 @@ public:
         return false;
     }
 
+    bool restore_snapshot(const CanonicalEnvelope& env,
+                         const OrderBookL2<DepthLevels>& book) noexcept {
+        const auto idx = env.header.instrument_id % MaxInstruments;
+        for (std::size_t i = 0; i < MaxInstruments; ++i) {
+            auto& slot = slots_[(idx + i) % MaxInstruments];
+            if (!slot.occupied.load(std::memory_order_acquire) ||
+                slot.instrument_id.load(std::memory_order_relaxed) == env.header.instrument_id) {
+                const auto seq = slot.seq_lock.load(std::memory_order_relaxed);
+                slot.seq_lock.store(seq + 1, std::memory_order_seq_cst);
+                slot.instrument_id.store(env.header.instrument_id, std::memory_order_relaxed);
+                slot.latest.store(env);
+                slot.writer_book = book;
+                slot.book.store(book);
+                slot.occupied.store(true, std::memory_order_relaxed);
+                slot.seq_lock.store(seq + 2, std::memory_order_seq_cst);
+                return true;
+            }
+        }
+        return false;
+    }
+
     [[nodiscard]] const CanonicalEnvelope* get(std::uint64_t instrument_id) const noexcept {
         thread_local CanonicalEnvelope snapshot{};
         OrderBookL2<DepthLevels> book{};
@@ -454,8 +519,11 @@ public:
 
 private:
     static void update_book(OrderBookL2<DepthLevels>& book, const CanonicalEnvelope& env) noexcept {
+        if ((env.header.flags & kFlagSnapshot) != 0) book.clear();
         if (env.header.msg_type == MsgType::EquityL3) {
             book.apply_equity_l3(env.get_payload<EquityL3Payload>());
+        } else if (env.header.msg_type == MsgType::EquityL3Replace) {
+            book.apply_equity_replace(env.get_payload<EquityReplacePayload>());
         } else if (env.header.msg_type == MsgType::OptionQuote) {
             const auto q = env.get_payload<OptionQuotePayload>();
             book.apply_top_of_book(q.bid_price_ns, q.bid_size, q.ask_price_ns, q.ask_size);
@@ -555,6 +623,11 @@ public:
                                           CanonicalEnvelope& out_env,
                                           OrderBookL2<DepthLevels>& out_book) const noexcept {
         return lvc_.try_read_snapshot(instrument_id, out_env, out_book);
+    }
+
+    bool import_book_snapshot(const CanonicalEnvelope& env,
+                              const OrderBookL2<DepthLevels>& book) noexcept {
+        return lvc_.restore_snapshot(env, book);
     }
 
     [[nodiscard]] std::uint64_t partition_seq() const noexcept { return partition_seq_; }

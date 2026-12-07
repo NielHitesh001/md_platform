@@ -139,11 +139,41 @@ void test_lse_mitch_adapter() {
     assert(snap_book.bid_levels == 0);  // Order 7777 was deleted cleanly from L2 book
 }
 
+void test_lse_order_table_reuses_terminal_slots() {
+    LseMitchAdapter<8> adapter(4, 1);
+    std::uint64_t order_id = 1;
+    std::vector<std::byte> add(36, std::byte{0});
+    put_le16(add, 0, 36);
+    add[2] = static_cast<std::byte>('A');
+    add[19] = static_cast<std::byte>('B');
+    put_le32(add, 20, 250);
+    put_le32(add, 24, 123);
+    put_le64(add, 28, 42'000'000'000ULL);
+    std::vector<std::byte> del(23, std::byte{0});
+    put_le16(del, 0, 23);
+    del[2] = static_cast<std::byte>('D');
+    put_le32(del, 19, 123);
+    for (std::uint64_t i = 0; i < 100'000; ++i) {
+        put_le64(add, 3, i + 1);
+        put_le64(add, 11, order_id);
+        assert(adapter.decode_next(add.data(), add.size(), i + 2).status == DecodeStatus::Ok);
+
+        put_le64(del, 3, i + 3);
+        put_le64(del, 11, order_id);
+        const auto deleted = adapter.decode_next(del.data(), del.size(), i + 4);
+        assert(deleted.status == DecodeStatus::Ok);
+        assert(deleted.envelope.get_payload<EquityL3Payload>().size == 250);
+        ++order_id;
+    }
+    assert(adapter.order_table_overflows() == 0);
+}
+
 }  // namespace
 
 int main() {
     test_opra_adapter();
     test_lse_mitch_adapter();
+    test_lse_order_table_reuses_terminal_slots();
     std::cout << "All C++20 additional venue adapter checks passed!\n";
     return 0;
 }

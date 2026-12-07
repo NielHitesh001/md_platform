@@ -526,6 +526,7 @@ int main(int argc, char** argv) {
                     std::chrono::steady_clock::now().time_since_epoch())
                     .count());
             platform->poll_archival(loop_now_ns);
+            platform->poll_pending_reorder(loop_now_ns);
             (void)platform->poll_recovery_updates();
             unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
                                    std::memory_order_release);

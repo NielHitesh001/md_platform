@@ -39,6 +39,7 @@ struct IngestStats {
     std::atomic<std::uint64_t> heartbeats_received{0};
     std::atomic<std::uint64_t> end_of_session_received{0};
     std::atomic<std::uint64_t> recv_errors{0};
+    std::atomic<std::uint64_t> order_table_overflows{0};
 };
 
 // Cold/capture-boundary interface separating raw network/file I/O from the frozen hot path.
@@ -692,6 +693,12 @@ public:
                 continue;
             }
 
+            if (!session_initialized_ || hdr.session != current_session_) {
+                current_session_ = hdr.session;
+                session_initialized_ = true;
+                platform_.reset_feed_session(hdr.sequence);
+            }
+
             // Validate message framing boundaries for all `hdr.message_count` messages before decoding.
             const std::byte* payload = pkt.data + 20;
             const std::size_t payload_len = pkt.size - 20;
@@ -728,6 +735,10 @@ public:
             }
             stats_.envelopes_forwarded += n;
             total_envelopes += n;
+        }
+        if constexpr (requires { mold_adapter.order_table_overflows(); }) {
+            stats_.order_table_overflows.store(
+                mold_adapter.order_table_overflows(), std::memory_order_relaxed);
         }
         return total_envelopes;
     }
@@ -771,6 +782,8 @@ private:
     std::array<std::byte, MaxDatagramBytes> rx_buf_{};
     IngestStats stats_{};
     bool end_of_session_{false};
+    bool session_initialized_{false};
+    std::array<char, 10> current_session_{};
 };
 
 }  // namespace md::ingest

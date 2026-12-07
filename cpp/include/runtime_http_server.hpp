@@ -281,6 +281,7 @@ private:
                 prom.write_counter("ingest_os_drops_total", ingest_stats->packets_dropped_os);
                 prom.write_counter("ingest_heartbeats_total", ingest_stats->heartbeats_received);
                 prom.write_counter("ingest_end_of_session_total", ingest_stats->end_of_session_received);
+                prom.write_counter("order_table_overflows_total", ingest_stats->order_table_overflows);
             }
             const bool conn = (feed_connected == nullptr) ? true : feed_connected->load(std::memory_order_acquire);
             const std::uint64_t gaps =

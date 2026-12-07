@@ -178,6 +178,7 @@ public:
             archive_push_failures += platform.partition_metrics(p).archive_push_failures;
         }
         sink.write_counter("archive_push_failures_total", archive_push_failures);
+        sink.write_counter("recovery_update_rejects_total", platform.recovery_update_rejects());
         sink.write_counter("ab_divergences_total", snap.ab_divergences);
         sink.write_counter("hot_symbol_migrations_total", snap.hot_symbol_migrations);
         sink.write_counter("fast_lane_overloads_total", health.fast_lane_overloads);

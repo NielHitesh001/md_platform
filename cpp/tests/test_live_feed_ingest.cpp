@@ -86,15 +86,36 @@ std::vector<std::byte> encode_itch_add(std::uint16_t locate,
 
 std::vector<std::byte> wrap_moldudp64(std::uint64_t seq,
                                       std::uint16_t msg_count,
-                                      const std::vector<std::byte>& payload) {
+                                      const std::vector<std::byte>& payload,
+                                      const char* session = "NASDAQTEST") {
     std::vector<std::byte> pkt(20 + payload.size(), std::byte{0});
-    std::memcpy(pkt.data(), "NASDAQTEST", 10);
+    std::memcpy(pkt.data(), session, 10);
     write_be64(pkt, 10, seq);
     write_be16(pkt, 18, msg_count);
     if (!payload.empty()) {
         std::memcpy(pkt.data() + 20, payload.data(), payload.size());
     }
     return pkt;
+}
+
+void test_session_rollover_resets_arbitration() {
+    RecordedDatagramSource<4, 256> src;
+    const auto msg1 = encode_itch_add(10, 1'000, 6001, 'B', 100, 1000000);
+    const auto msg2 = encode_itch_add(10, 2'000, 6002, 'B', 100, 1000000);
+    const auto first = wrap_moldudp64(100, 1, msg1, "NASDAQTEST");
+    const auto rollover = wrap_moldudp64(1, 1, msg2, "NASDAQNEW ");
+    assert(src.push_packet(first.data(), first.size(), kFlagLineA, 1'000));
+    assert(src.push_packet(rollover.data(), rollover.size(), kFlagLineA, 2'000));
+
+    NullSink sink;
+    RecordingReplay replay;
+    using PlatformT = MarketDataPlatform<2, 32, 64, 4, 1>;
+    PlatformT platform(sink, replay, 1, 10'000);
+    Itch50Adapter<32> itch(1, 1);
+    LiveFeedIngestor<PlatformT> ingestor(src, itch, platform);
+    assert(ingestor.poll_moldudp64_batch(4, itch, 3'000'000) == 2);
+    assert(platform.telemetry().sequence_gaps == 0);
+    assert(replay.requests == 0);
 }
 
 // 1. Real POSIX UDP loopback socket -> LiveFeedIngestor -> Itch50Adapter -> MarketDataPlatform.
@@ -174,6 +195,7 @@ void test_recorded_feed_packet_loss_and_recovery() {
     LiveFeedIngestor<PlatformT> ingestor(recorded, itch, *platform);
 
     const std::size_t n = ingestor.poll_moldudp64_batch(16, itch, /*now_ns=*/5'000'000);
+    platform->poll_pending_reorder(5'001'000);
     assert(n == 4);
     assert(recorded.dropped_count() == 1);
     assert(replay.requests == 1);
@@ -490,6 +512,7 @@ void test_sustained_udp_loopback_with_replay_recovery() {
 }  // namespace
 
 int main() {
+    test_session_rollover_resets_arbitration();
     test_real_udp_loopback_ingest();
     test_recorded_feed_packet_loss_and_recovery();
     test_socket_error_handling_and_rcvbuf();

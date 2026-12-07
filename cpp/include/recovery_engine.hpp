@@ -35,6 +35,13 @@ public:
         std::atomic<bool> occupied{false};
     };
 
+    void mark_venue_stale(std::uint64_t from_seq, std::uint64_t to_seq) noexcept {
+        venue_gap_from_seq_.store(from_seq, std::memory_order_relaxed);
+        venue_gap_to_seq_.store(to_seq, std::memory_order_relaxed);
+        venue_recovery_pending_.store(false, std::memory_order_relaxed);
+        venue_stale_.store(true, std::memory_order_release);
+    }
+
     void mark_stale(std::uint64_t instrument_id,
                     std::uint64_t from_seq,
                     std::uint64_t to_seq) noexcept {
@@ -71,6 +78,14 @@ public:
 
     [[nodiscard]] bool clear_stale(std::uint64_t instrument_id,
                                    std::uint64_t recovered_through_seq) noexcept {
+        if (venue_stale_.load(std::memory_order_acquire)) {
+            if (recovered_through_seq < venue_gap_to_seq_.load(std::memory_order_acquire)) {
+                venue_recovery_pending_.store(false, std::memory_order_release);
+                return false;
+            }
+            venue_stale_.store(false, std::memory_order_release);
+            venue_recovery_pending_.store(false, std::memory_order_release);
+        }
         const auto idx = instrument_id % MaxInstruments;
         for (std::size_t i = 0; i < MaxInstruments; ++i) {
             auto& s = states_[(idx + i) % MaxInstruments];
@@ -92,6 +107,11 @@ public:
     }
 
     [[nodiscard]] bool try_mark_recovery_pending(std::uint64_t instrument_id) noexcept {
+        if (venue_stale_.load(std::memory_order_acquire)) {
+            bool expected = false;
+            return venue_recovery_pending_.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel, std::memory_order_relaxed);
+        }
         const auto idx = instrument_id % MaxInstruments;
         for (std::size_t i = 0; i < MaxInstruments; ++i) {
             auto& s = states_[(idx + i) % MaxInstruments];
@@ -119,6 +139,7 @@ public:
     }
 
     [[nodiscard]] bool is_stale(std::uint64_t instrument_id) const noexcept {
+        if (venue_stale_.load(std::memory_order_acquire)) return true;
         const auto idx = instrument_id % MaxInstruments;
         for (std::size_t i = 0; i < MaxInstruments; ++i) {
             const auto& s = states_[(idx + i) % MaxInstruments];
@@ -131,6 +152,7 @@ public:
     }
 
     [[nodiscard]] std::uint64_t stale_count() const noexcept {
+        if (venue_stale_.load(std::memory_order_acquire)) return 1;
         std::uint64_t count = 0;
         for (const auto& state : states_) {
             if (state.occupied.load(std::memory_order_acquire) &&
@@ -143,6 +165,10 @@ public:
 
 private:
     std::array<State, MaxInstruments> states_{};
+    std::atomic<bool> venue_stale_{false};
+    std::atomic<std::uint64_t> venue_gap_from_seq_{0};
+    std::atomic<std::uint64_t> venue_gap_to_seq_{0};
+    std::atomic<bool> venue_recovery_pending_{false};
 };
 
 [[nodiscard]] inline md::hotpath::CanonicalEnvelope make_gap_notice(

@@ -8,6 +8,14 @@ The shipped runtime drains archive rings from its event loop and exports archive
 
 SIGTERM completes with exit status 0 after the graceful drain attempt. If archival upload is unavailable or backpressured, the runtime logs the number of events remaining in its archive agent buffers; successful process shutdown does not mean those events were durably uploaded.
 
+## Feed correctness follow-up
+
+The feed owner holds sequence gaps inside a 64-packet reorder window for 100 ns of feed time, then releases the oldest buffered packet and declares any remaining gap. The runtime polls the holdback timer every loop. MoldUDP64 session changes reset the sequence baseline and clear pending packets; jumps larger than one million sequences also resynchronize. These bounds are chosen to keep memory fixed and recovery latency bounded.
+
+Sequence gaps now create a venue-level stale range and replay request with instrument ID 0 because the missing message's instrument is unknown. A recovery sequence that does not cover the range is counted as rejected. Recovery updates are treated as book snapshots and replace the instrument's prior L2 state. ITCH Delete, attributed Add, execution-with-price, and Replace are decoded; Replace uses a distinct canonical message type carrying old and new order state. ITCH and LSE order tables reuse tombstones with bounded probing and expose overflow counts.
+
+Hot-symbol migration copies the current envelope and book to the target fast lane before routing the triggering event, then completes the route handoff. The conflator ignores an older venue sequence after a newer event. This preserves the book snapshot across the synchronous feed-owner handoff; it does not impose a total order on consumers reading separate partition rings.
+
 ## Toolchain
 
 | Item | Baseline/final environment |

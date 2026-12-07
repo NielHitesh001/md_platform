@@ -133,6 +133,7 @@ void test_forced_gaps_and_replay_recovery() {
     // but platform must still mark instrument stale, emit GapNotice, and flag post-gap packets.
     ts += 1000;
     platform->on_feed_packet(make_equity(101, 7, 101'000'000'000LL, ts), kFlagLineA, ts);
+    platform->poll_pending_reorder(ts + 1'000);
     assert(replay.requests == 1);
     assert(replay.accepted == 0);
     assert(replay.last_req.from_seq == 4);
@@ -152,6 +153,7 @@ void test_forced_gaps_and_replay_recovery() {
     // Second forced gap: jump 8 -> 12; replay client now accepts.
     ts += 1000;
     platform->on_feed_packet(make_equity(101, 12, 103'000'000'000LL, ts), kFlagLineB, ts);
+    platform->poll_pending_reorder(ts + 1'000);
     assert(replay.requests == 2);
     assert(replay.accepted == 1);
     assert(platform->recovery_tracker().is_stale(101));

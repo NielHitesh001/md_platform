@@ -306,6 +306,7 @@ void test_runtime_http_server() {
     const auto mx = http_get_local(port, "/metrics");
     assert(mx.find("200 OK") != std::string::npos);
     assert(mx.find("md_platform_ingest_packets_received_total{venue_id=\"7\"} 42") != std::string::npos);
+    assert(mx.find("md_platform_order_table_overflows_total{venue_id=\"7\"} 0") != std::string::npos);
     assert(mx.find("md_platform_unrecovered_gaps{venue_id=\"7\"} 1.000000") != std::string::npos);
 
     srv.stop();

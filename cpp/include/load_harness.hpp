@@ -134,6 +134,7 @@ public:
 
 private:
     void drain_cycle(std::uint64_t now_ns, LoadRunReport& report) noexcept {
+        platform_.poll_pending_reorder(now_ns);
         for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
             report.m2m_events_received += platform_.poll_distribution(
                 p, now_ns, [](const md::hotpath::CanonicalEnvelope&) noexcept {});

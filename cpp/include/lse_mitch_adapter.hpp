@@ -18,6 +18,7 @@ public:
         : venue_id_(venue_id), next_seq_(initial_seq) {}
 
     [[nodiscard]] std::uint32_t venue_id() const noexcept override { return venue_id_; }
+    [[nodiscard]] std::uint64_t order_table_overflows() const noexcept { return order_table_overflows_; }
     void set_next_seq(std::uint64_t seq) noexcept { next_seq_ = seq; }
 
     [[nodiscard]] DecodeResult decode_next(
@@ -66,6 +67,7 @@ public:
             std::uint32_t qty = 0;
             std::uint8_t side = 0;
             lookup_order(order_id, price_ns, qty, side);
+            erase_order(order_id);
             return DecodeResult{
                 .status = DecodeStatus::Ok,
                 .bytes_consumed = msg_len,
@@ -81,46 +83,68 @@ public:
     }
 
 private:
+    static constexpr std::size_t kTableCapacity = MaxActiveOrders * 2;
+    static constexpr std::size_t kMaxProbe = (kTableCapacity < 32) ? kTableCapacity : 32;
     struct OrderSlot {
         std::uint64_t order_id{0};
         std::int64_t price_ns{0};
         std::uint32_t size{0};
         std::uint8_t side{0};
         bool occupied{false};
+        bool deleted{false};
     };
 
     void track_order(std::uint64_t order_id,
                      std::int64_t price_ns,
                      std::uint32_t size,
                      std::uint8_t side) noexcept {
-        const auto idx = order_id % MaxActiveOrders;
-        for (std::size_t i = 0; i < MaxActiveOrders; ++i) {
-            auto& s = orders_[(idx + i) % MaxActiveOrders];
-            if (!s.occupied || s.order_id == order_id) {
-                s = OrderSlot{
-                    .order_id = order_id,
-                    .price_ns = price_ns,
-                    .size = size,
-                    .side = side,
-                    .occupied = true,
-                };
+        const auto idx = order_id % kTableCapacity;
+        std::size_t tombstone = kTableCapacity;
+        for (std::size_t i = 0; i < kMaxProbe; ++i) {
+            auto& s = orders_[(idx + i) % kTableCapacity];
+            if (s.occupied && s.order_id == order_id) {
+                tombstone = (idx + i) % kTableCapacity;
+                break;
+            }
+            if (s.deleted && tombstone == kTableCapacity) tombstone = (idx + i) % kTableCapacity;
+            if (!s.occupied && !s.deleted) {
+                if (tombstone == kTableCapacity) tombstone = (idx + i) % kTableCapacity;
+                orders_[tombstone] = OrderSlot{order_id, price_ns, size, side, true, false};
                 return;
             }
         }
+        if (tombstone != kTableCapacity) {
+            orders_[tombstone] = OrderSlot{order_id, price_ns, size, side, true, false};
+            return;
+        }
+        ++order_table_overflows_;
     }
 
     void lookup_order(std::uint64_t order_id,
                       std::int64_t& out_px,
                       std::uint32_t& out_sz,
                       std::uint8_t& out_side) const noexcept {
-        const auto idx = order_id % MaxActiveOrders;
-        for (std::size_t i = 0; i < MaxActiveOrders; ++i) {
-            const auto& s = orders_[(idx + i) % MaxActiveOrders];
-            if (!s.occupied) return;
+        const auto idx = order_id % kTableCapacity;
+        for (std::size_t i = 0; i < kMaxProbe; ++i) {
+            const auto& s = orders_[(idx + i) % kTableCapacity];
+            if (!s.occupied && !s.deleted) return;
             if (s.order_id == order_id) {
                 out_px = s.price_ns;
                 out_sz = s.size;
                 out_side = s.side;
+                return;
+            }
+        }
+    }
+
+    void erase_order(std::uint64_t order_id) noexcept {
+        const auto idx = order_id % kTableCapacity;
+        for (std::size_t i = 0; i < kMaxProbe; ++i) {
+            auto& s = orders_[(idx + i) % kTableCapacity];
+            if (!s.occupied && !s.deleted) return;
+            if (s.occupied && s.order_id == order_id) {
+                s.occupied = false;
+                s.deleted = true;
                 return;
             }
         }
@@ -155,7 +179,8 @@ private:
 
     std::uint32_t venue_id_;
     std::uint64_t next_seq_;
-    std::array<OrderSlot, MaxActiveOrders> orders_{};
+    std::array<OrderSlot, kTableCapacity> orders_{};
+    std::uint64_t order_table_overflows_{0};
 };
 
 }  // namespace md::adapters

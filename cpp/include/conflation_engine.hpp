@@ -31,6 +31,7 @@ public:
         for (std::size_t i = 0; i < MaxInstruments; ++i) {
             auto& s = slots_[(idx + i) % MaxInstruments];
             if (!s.occupied || s.instrument_id == env.header.instrument_id) {
+                if (s.occupied && env.header.venue_seq < s.latest.header.venue_seq) return;
                 s.instrument_id = env.header.instrument_id;
                 s.latest = env;
                 s.dirty = true;

@@ -40,6 +40,7 @@ void test_prometheus_export() {
     env.header.venue_seq = 3;
     env.header.ingest_ts_ns = 1'001'000;
     platform.on_feed_packet(env, kFlagLineA, 1'001'500);
+    platform.poll_pending_reorder(1'003'000);
 
     for (std::size_t p = 0; p < platform.kTotalPartitions; ++p) {
         (void)platform.poll_distribution(p, 1'002'000, [](const CanonicalEnvelope&) noexcept {});
