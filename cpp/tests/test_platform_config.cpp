@@ -297,11 +297,11 @@ void test_runtime_http_server() {
     assert(rz.find("200 OK") != std::string::npos);
     assert(rz.find("\"ready\":true") != std::string::npos);
 
-    // Simulate unrecovered gap -> /readyz returns 503
+    // A replay gap is tracked but does not make readiness permanently fail when replay is unavailable.
     unrec_gaps.store(1, std::memory_order_release);
     const auto rz_gap = http_get_local(port, "/readyz");
-    assert(rz_gap.find("503 Service Unavailable") != std::string::npos);
-    assert(rz_gap.find("\"ready\":false") != std::string::npos);
+    assert(rz_gap.find("200 OK") != std::string::npos);
+    assert(rz_gap.find("\"ready\":true") != std::string::npos);
 
     const auto mx = http_get_local(port, "/metrics");
     assert(mx.find("200 OK") != std::string::npos);

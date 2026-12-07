@@ -2,6 +2,12 @@
 
 Audit date: 2026-12-06. Claims register: [CLAIMS.md](CLAIMS.md). Baseline was run in a detached worktree at original `5eb8261`. Follow-up verification includes commits `e0d7731`, `ea9d7ad`, `427d56c`, `f2ff499`, `5b3d86a`, `03118f6`, and `5d1ac8a`. Retained logs are under the repository-relative `docs/audit/logs/` path. Workstation and temporary local paths found in prior commits have been scrubbed from the current tree; see [HISTORY_EXPOSURE.md](HISTORY_EXPOSURE.md) for the immutable-history finding. New follow-up results were run interactively and were not saved as raw logs. PASS means completed successfully in the named environment; NOT RUN means no reliable evidence is available.
 
+## Runtime readiness and shutdown behavior
+
+The shipped runtime drains archive rings from its event loop and exports archive ring push failures. `/readyz` reflects lifecycle and feed connectivity; it does not fail solely because the recovery tracker has stale instruments. The runtime's replay client only logs replay requests, and TCP exchange replay is not implemented, so operators must use the stale count and replay telemetry to identify possible data gaps. The first observed venue sequence establishes the arbitrator baseline because no durable sequence checkpoint is available at startup.
+
+SIGTERM completes with exit status 0 after the graceful drain attempt. If archival upload is unavailable or backpressured, the runtime logs the number of events remaining in its archive agent buffers; successful process shutdown does not mean those events were durably uploaded.
+
 ## Toolchain
 
 | Item | Baseline/final environment |

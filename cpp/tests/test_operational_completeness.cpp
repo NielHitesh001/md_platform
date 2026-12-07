@@ -25,7 +25,11 @@ public:
 
 class MockReplay final : public IReplayClient {
 public:
-    bool request_replay(const ReplayRequest&) noexcept override { return true; }
+    bool request_replay(const ReplayRequest&) noexcept override {
+        ++requests;
+        return true;
+    }
+    std::uint64_t requests{0};
 };
 
 CanonicalEnvelope make_tick(std::uint64_t inst,
@@ -123,11 +127,22 @@ void test_graceful_shutdown_drain() {
     assert(platform.telemetry().archive_stats.events_consumed == 5);
 }
 
+void test_first_observed_sequence_initializes_arbitrator() {
+    MockSink sink;
+    MockReplay replay;
+    MarketDataPlatform<2, 32, 64, 2, 1> platform(sink, replay, /*venue_id=*/1);
+    platform.on_feed_packet(make_tick(77, 1000, 100'000, 1'000'000), kFlagLineA, 1'000'100);
+    assert(replay.requests == 0);
+    assert(platform.recovery_tracker().stale_count() == 0);
+    assert(platform.telemetry().sequence_gaps == 0);
+}
+
 }  // namespace
 
 int main() {
     test_fast_lane_overload_and_health_checks();
     test_graceful_shutdown_drain();
+    test_first_observed_sequence_initializes_arbitrator();
     std::cout << "All C++20 operational completeness checks passed!\n";
     return 0;
 }

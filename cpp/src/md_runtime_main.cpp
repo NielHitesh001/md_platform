@@ -521,6 +521,11 @@ int main(int argc, char** argv) {
 
     if (!oneshot) {
         while (g_signal_count.load(std::memory_order_acquire) == 0) {
+            const auto loop_now_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            platform->poll_archival(loop_now_ns);
             (void)platform->poll_recovery_updates();
             unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
                                    std::memory_order_release);
@@ -532,6 +537,7 @@ int main(int argc, char** argv) {
                             .count());
                     (void)ingestor->poll_moldudp64_batch(64, *itch, now_ns);
                     ingestor->sync_udp_stats(*udp_rx);
+                    platform->poll_archival(now_ns);
                     for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
                         platform->poll_distribution(
                             p, now_ns, [](const md::hotpath::CanonicalEnvelope&) noexcept {});
@@ -573,5 +579,10 @@ int main(int argc, char** argv) {
               << " archival_flushed=" << (drain.all_archival_flushed ? "true" : "false")
               << " packets_received=" << ingestor->stats().packets_received
               << " parse_errors=" << ingestor->stats().parse_errors << "\n";
-    return (drain.all_rings_empty && drain.all_archival_flushed) ? 0 : 5;
+    if (!drain.all_rings_empty || !drain.all_archival_flushed) {
+        std::cerr << "[ERROR] Clean shutdown completed with "
+                  << platform->archive_buffered_events()
+                  << " events unflushed; archival transport is unavailable or backpressured\n";
+    }
+    return 0;
 }

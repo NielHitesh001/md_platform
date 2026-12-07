@@ -173,6 +173,11 @@ public:
         // Correctness & operational counters
         sink.write_counter("sequence_gaps_total", snap.sequence_gaps);
         sink.write_counter("lvc_insert_failures_total", platform.lvc_insert_failures());
+        std::uint64_t archive_push_failures = 0;
+        for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
+            archive_push_failures += platform.partition_metrics(p).archive_push_failures;
+        }
+        sink.write_counter("archive_push_failures_total", archive_push_failures);
         sink.write_counter("ab_divergences_total", snap.ab_divergences);
         sink.write_counter("hot_symbol_migrations_total", snap.hot_symbol_migrations);
         sink.write_counter("fast_lane_overloads_total", health.fast_lane_overloads);

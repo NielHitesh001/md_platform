@@ -257,9 +257,7 @@ private:
         if (path == "/readyz") {
             auto health = platform.health_status();
             const bool conn = (feed_connected == nullptr) ? true : feed_connected->load(std::memory_order_acquire);
-            const std::uint64_t gaps =
-                (unrecovered_gaps == nullptr) ? 0 : unrecovered_gaps->load(std::memory_order_acquire);
-            if (!conn || gaps > 0) {
+            if (!conn) {
                 health.ready = false;
             }
             std::array<char, 1024> body{};

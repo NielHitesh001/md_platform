@@ -187,6 +187,14 @@ class ABArbitrator {
 public:
     explicit ABArbitrator(std::uint64_t initial_seq = 1) noexcept : next_seq_(initial_seq) {}
 
+    void reset(std::uint64_t initial_seq) noexcept {
+        next_seq_ = initial_seq;
+        gaps_detected_ = 0;
+        duplicates_discarded_ = 0;
+        line_a_wins_ = 0;
+        line_b_wins_ = 0;
+    }
+
     [[nodiscard]] ArbResult on_packet(std::uint64_t venue_seq, std::uint8_t line_flag) noexcept {
         if (venue_seq < next_seq_) {
             ++duplicates_discarded_;

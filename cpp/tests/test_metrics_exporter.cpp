@@ -56,6 +56,7 @@ void test_prometheus_export() {
     assert(text.find("md_platform_health_ready 1.000000") != std::string_view::npos);
     assert(text.find("md_platform_sequence_gaps_total 1") != std::string_view::npos);
     assert(text.find("md_platform_archive_segments_flushed_total 1") != std::string_view::npos);
+    assert(text.find("md_platform_archive_push_failures_total 0") != std::string_view::npos);
     assert(text.find("md_platform_e2e_latency_count 3") != std::string_view::npos);
     assert(text.find("md_platform_e2e_latency_bucket_inf 3") != std::string_view::npos);
 

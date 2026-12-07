@@ -138,6 +138,10 @@ public:
             return;
         }
         (void)poll_recovery_updates();
+        if (!sequence_initialized_) {
+            arbitrator_.reset(env.header.venue_seq);
+            sequence_initialized_ = true;
+        }
         const std::uint64_t prev_expected = arbitrator_.next_expected_seq();
         const auto arb_res = arbitrator_.on_packet(env.header.venue_seq, line_flag);
         if (arb_res == md::hotpath::ArbResult::DuplicateDiscarded) [[unlikely]] {
@@ -279,6 +283,12 @@ public:
     [[nodiscard]] const md::hotpath::PartitionFanoutMetrics& partition_metrics(
         std::size_t partition_idx) const noexcept {
         return partitions_[partition_idx].fanout_metrics();
+    }
+
+    [[nodiscard]] std::uint64_t archive_buffered_events() const noexcept {
+        std::uint64_t total = 0;
+        for (const auto& agent : archive_agents_) total += agent.buffered_events();
+        return total;
     }
 
     [[nodiscard]] std::uint64_t lvc_insert_failures() const noexcept {
@@ -471,6 +481,7 @@ private:
     std::uint32_t venue_id_;
     md::recovery::IReplayClient& replay_client_;
     md::hotpath::ABArbitrator arbitrator_{1};
+    bool sequence_initialized_{false};
     md::recovery::InstrumentRecoveryTracker<MaxInstruments> recovery_tracker_{};
     RecoveryUpdateQueue<64> recovery_updates_{};
     std::atomic<std::uint64_t> recovery_update_drops_{0};

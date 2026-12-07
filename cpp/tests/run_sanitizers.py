@@ -24,7 +24,10 @@ def free_port(sock_type: int) -> int:
 
 
 def read_url(url: str) -> str:
-    with urllib.request.urlopen(url, timeout=2) as response:
+    try:
+        with urllib.request.urlopen(url, timeout=2) as response:
+            return response.read().decode("utf-8")
+    except urllib.error.HTTPError as response:
         return response.read().decode("utf-8")
 
 
@@ -63,7 +66,8 @@ def run_thread_sanitized_runtime(binary: Path, root: Path) -> None:
 
         metrics_url = f"http://127.0.0.1:{metrics_port}/metrics"
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-            for seq in range(1, 151):
+            for index in range(150):
+                seq = 1000 + index + (1 if index >= 75 else 0)
                 itch = bytearray(38)
                 itch[0:2] = (36).to_bytes(2, "big")
                 itch[2] = ord("A")
@@ -80,8 +84,12 @@ def run_thread_sanitized_runtime(binary: Path, root: Path) -> None:
                     + itch
                 )
                 sender.sendto(mold, ("127.0.0.1", feed_port))
-                if seq % 10 == 0:
+                if index % 10 == 9:
+                    ready = read_url(f"http://127.0.0.1:{metrics_port}/readyz")
+                    if '"ready":true' not in ready:
+                        raise RuntimeError(f"Runtime readiness failed during UDP traffic: {ready}")
                     read_url(metrics_url)
+                time.sleep(0.0002)
 
         expected = re.compile(r"md_platform_ingest_packets_received_total\{[^}]+\} 150(?:\.0+)?$")
         deadline = time.monotonic() + 5
@@ -92,13 +100,22 @@ def run_thread_sanitized_runtime(binary: Path, root: Path) -> None:
             if time.monotonic() >= deadline:
                 raise TimeoutError("TSan runtime did not ingest the full UDP batch")
             time.sleep(0.05)
+        if not any("md_platform_archive_events_consumed_total" in line and not line.endswith(" 0")
+                   for line in metrics.splitlines()):
+            raise RuntimeError("Runtime did not consume archive events")
+        if not any(line.startswith("md_platform_archive_push_failures_total") and line.endswith(" 0")
+                   for line in metrics.splitlines()):
+            raise RuntimeError("Runtime reported archive ring push failures")
+        ready = read_url(f"http://127.0.0.1:{metrics_port}/readyz")
+        if '"ready":true' not in ready:
+            raise RuntimeError("Runtime was not ready after UDP traffic and a sequence gap")
 
         proc.send_signal(signal.SIGTERM)
         output, _ = proc.communicate(timeout=15)
         if "WARNING: ThreadSanitizer" in output:
             raise RuntimeError("ThreadSanitizer reported a runtime race")
-        if proc.returncode != 5 or "archival_flushed=false" not in output:
-            raise RuntimeError("Runtime did not report the unavailable archival transport failure")
+        if proc.returncode != 0 or "events unflushed" not in output:
+            raise RuntimeError("Runtime did not report clean shutdown with unflushed archival events")
         if "tcp_exchange_replay=not-live" not in output:
             raise RuntimeError(
                 "Runtime startup did not disclose that TCP exchange replay is not live"
