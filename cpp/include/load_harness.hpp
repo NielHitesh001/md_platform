@@ -101,6 +101,9 @@ public:
             ++venue_seq;
 
             if (recovery_countdown > 0 && --recovery_countdown == 0) {
+                // The synthetic clock advances more slowly than a real feed. Expire
+                // any held gap before delivering its replay snapshot.
+                platform_.poll_pending_reorder(sim_ns + 1'000'000ULL);
                 env.header.instrument_id = pending_recovery_inst;
                 env.header.venue_seq = pending_recovery_seq;
                 platform_.on_recovery_reconciled(env, sim_ns + 15);

@@ -58,6 +58,46 @@ public:
     }
 };
 
+class InMemoryTestArchiveSink final : public md::archive::IObjectSink {
+public:
+    bool put_segment(std::uint64_t,
+                     const std::byte* data,
+                     std::size_t size_bytes) noexcept override {
+        if (data == nullptr || size_bytes % sizeof(md::hotpath::CanonicalEnvelope) != 0) {
+            return false;
+        }
+        const std::size_t count = size_bytes / sizeof(md::hotpath::CanonicalEnvelope);
+        for (std::size_t i = 0; i < count; ++i) {
+            md::hotpath::CanonicalEnvelope env{};
+            std::memcpy(&env, data + i * sizeof(env), sizeof(env));
+            event_count_.fetch_add(1, std::memory_order_relaxed);
+            if (env.header.msg_type == md::hotpath::MsgType::GapNotice) {
+                gap_count_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                equity_seq_count_.fetch_add(1, std::memory_order_relaxed);
+                equity_seq_sum_.fetch_add(env.header.venue_seq, std::memory_order_relaxed);
+                equity_seq_xor_.fetch_xor(env.header.venue_seq, std::memory_order_relaxed);
+            }
+        }
+        return true;
+    }
+
+    void print_summary() const noexcept {
+        std::cout << "[TEST_ARCHIVE] events=" << event_count_.load(std::memory_order_relaxed)
+                  << " equity_events=" << equity_seq_count_.load(std::memory_order_relaxed)
+                  << " equity_seq_sum=" << equity_seq_sum_.load(std::memory_order_relaxed)
+                  << " equity_seq_xor=" << equity_seq_xor_.load(std::memory_order_relaxed)
+                  << " gap_notices=" << gap_count_.load(std::memory_order_relaxed) << "\n";
+    }
+
+private:
+    std::atomic<std::uint64_t> event_count_{0};
+    std::atomic<std::uint64_t> equity_seq_count_{0};
+    std::atomic<std::uint64_t> equity_seq_sum_{0};
+    std::atomic<std::uint64_t> equity_seq_xor_{0};
+    std::atomic<std::uint64_t> gap_count_{0};
+};
+
 class LoggingReplayClient final : public md::recovery::IReplayClient {
 public:
     bool request_replay(const md::recovery::ReplayRequest& req) noexcept override {
@@ -174,6 +214,7 @@ void print_usage(const char* argv0) {
         << "  --metrics-port <port>           HTTP /healthz,/readyz,/metrics port (0=disabled, default: 9100)\n"
         << "  --metrics-bind <ip>             HTTP bind IP (default: 127.0.0.1)\n"
         << "  --test-ephemeral-metrics-port   Bind HTTP server to ephemeral port 0 and log actual port\n"
+        << "  --test-archive-sink             Use an in-memory archive sink (integration tests only)\n"
         << "  --feed-bind <ip>                UDP feed bind IP (default: 127.0.0.1)\n"
         << "  --feed-port <port>              UDP MoldUDP64 feed port (0=standby/no UDP socket)\n"
         << "  --feed-mcast <group>            Optional multicast group IP to join\n"
@@ -203,6 +244,7 @@ int main(int argc, char** argv) {
     bool has_cli_metrics_bind = false;
     std::string cli_metrics_bind;
     bool test_ephemeral_metrics_port = false;
+    bool use_test_archive_sink = false;
     bool has_cli_feed_bind = false;
     std::string cli_feed_bind;
     bool has_cli_feed_port = false;
@@ -256,6 +298,8 @@ int main(int argc, char** argv) {
             cli_metrics_bind = need_val("--metrics-bind");
         } else if (arg == "--test-ephemeral-metrics-port") {
             test_ephemeral_metrics_port = true;
+        } else if (arg == "--test-archive-sink") {
+            use_test_archive_sink = true;
         } else if (arg == "--feed-bind") {
             has_cli_feed_bind = true;
             cli_feed_bind = need_val("--feed-bind");
@@ -359,7 +403,9 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    using PlatformT = md::platform::MarketDataPlatform<2, 1024, 1024, 64, 1>;
+    // A burst-capable archive/distribution queue prevents a single scheduler
+    // turn from rejecting venue traffic while the cold archival poll catches up.
+    using PlatformT = md::platform::MarketDataPlatform<2, 8192, 1024, 64, 1>;
     if (cfg.shared_partitions != 2 || cfg.fast_lane_partitions != 1) {
         std::cerr << "[ERROR] Configuration validation failed (code="
                   << static_cast<int>(md::config::ConfigError::PartitionCountMismatch)
@@ -370,13 +416,18 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    // The binary has no S3 SDK dependency; fail archival explicitly instead of claiming success.
+    // The runtime has no S3 SDK dependency. Tests may select an in-memory archive sink;
+    // normal runs retain an explicit permanent-error transport rather than claiming S3 success.
     UnavailableS3Transport s3_transport;
-    if (log_lvl <= LogLevel::Warn) {
+    InMemoryTestArchiveSink test_archive_sink;
+    if (!use_test_archive_sink && log_lvl <= LogLevel::Warn) {
         std::cerr << "[WARN] S3 transport is unavailable; archival uploads will fail\n";
     }
     StdoutBackoff backoff;
-    md::archive::S3ObjectSink sink(s3_transport, backoff, cfg.s3_config);
+    md::archive::S3ObjectSink s3_sink(s3_transport, backoff, cfg.s3_config);
+    md::archive::IObjectSink& sink = use_test_archive_sink
+                                         ? static_cast<md::archive::IObjectSink&>(test_archive_sink)
+                                         : static_cast<md::archive::IObjectSink&>(s3_sink);
     LoggingReplayClient replay_client;
 
     auto platform = std::make_unique<PlatformT>(
@@ -613,5 +664,6 @@ int main(int argc, char** argv) {
                   << platform->archive_buffered_events()
                   << " events unflushed; archival transport is unavailable or backpressured\n";
     }
+    if (use_test_archive_sink) test_archive_sink.print_summary();
     return 0;
 }

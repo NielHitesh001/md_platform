@@ -198,7 +198,7 @@ void test_recovery_snapshot_replaces_book_state() {
     initial.set_payload(initial_payload);
     platform.on_feed_packet(initial, kFlagLineA, 1'100);
     platform.on_feed_packet(make_tick(55, 3, 101'000, 2'000), kFlagLineA, 2'100);
-    platform.poll_pending_reorder(2'200);
+    platform.poll_pending_reorder(1'002'100);
     auto snapshot = make_tick(55, 3, 102'000, 3'000);
     auto snapshot_payload = snapshot.get_payload<EquityL3Payload>();
     snapshot_payload.size = 300;

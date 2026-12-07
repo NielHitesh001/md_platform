@@ -111,13 +111,16 @@ void test_multi_process_and_multi_host_fanout() {
     assert(rdma_sender.frames_sent == 2);
     assert(rdma_m2m.buffered() == 0);
 
-    // UI gRPC transport received exactly 1 conflated snapshot.
-    assert(grpc_sender.frames_sent == 1);
-    assert(bus.metrics().conflated_published == 1);
+    // L1 authorization does not cause L3-to-L1 projection. Until a view builder
+    // exists, the subscriber receives no L3 equity order event.
+    assert(grpc_sender.frames_sent == 0);
+    assert(bus.metrics().conflated_published == 0);
 
     // Disconnected transport is cleanly skipped without crashing.
     grpc_sender.connected = false;
-    bus.publish_conflated(make_tick(42, 5, 100'005, 2'000'000), 1);
+    auto option_quote = make_tick(42, 5, 100'005, 2'000'000);
+    option_quote.header.msg_type = MsgType::OptionQuote;
+    bus.publish_conflated(option_quote, 1);
     assert(bus.metrics().disconnected_skips == 1);
 
     grpc_sender.connected = true;
@@ -125,7 +128,8 @@ void test_multi_process_and_multi_host_fanout() {
     assert(platform.control().update_entitlement(
         platform.entitlements(),
         EntitlementRule{ui_key, DeliveryMode::Denied, DepthLevel::None}));
-    bus.publish_conflated(make_tick(42, 6, 100'006, 2'000'100), 1);
+    option_quote.header.venue_seq = 6;
+    bus.publish_conflated(option_quote, 1);
     assert(bus.metrics().conflated_published == conflated_before_revoke);
     // Invalid enum values are rejected at rule publication.
     assert(!platform.control().update_entitlement(
@@ -148,11 +152,31 @@ void test_remote_batch_stays_bounded_after_backpressure() {
     assert(sender.bytes_sent == 2 * sizeof(CanonicalEnvelope));
 }
 
+void test_l1_subscriber_does_not_receive_l3_equity_events() {
+    MockSink sink;
+    MockReplay replay;
+    MarketDataPlatform<2, 64, 64, 4, 1> platform(sink, replay, 1);
+    const EntitlementKey l1_key{400, 4, 1, AssetClass::Equity};
+    assert(platform.control().update_entitlement(
+        platform.entitlements(),
+        EntitlementRule{l1_key, DeliveryMode::ConflatedRealTime, DepthLevel::L1}));
+    MockWireSender sender;
+    RemoteFrameTransport<1> transport(TransportKind::TcpGrpc, sender);
+    DistributionFanoutBus<2> bus;
+    assert(bus.register_subscriber(
+        4, platform.gateway(), l1_key, DeliveryMode::ConflatedRealTime, DepthLevel::L1, transport));
+
+    bus.publish_conflated(make_tick(42, 10, 101'000, 2'000'000), 1);
+    assert(sender.frames_sent == 0);
+    assert(bus.metrics().conflated_published == 0);
+}
+
 }  // namespace
 
 int main() {
     test_multi_process_and_multi_host_fanout();
     test_remote_batch_stays_bounded_after_backpressure();
+    test_l1_subscriber_does_not_receive_l3_equity_events();
     std::cout << "All C++20 distribution transport checks passed!\n";
     return 0;
 }

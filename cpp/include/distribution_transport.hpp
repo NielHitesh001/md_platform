@@ -188,6 +188,7 @@ public:
                 s.occupied = false;
                 continue;
             }
+            if (!within_requested_depth(s, env)) continue;
             const auto st = s.transport->publish(env);
             if (st == PublishStatus::Ok) {
                 ++metrics_.unconflated_published;
@@ -210,6 +211,7 @@ public:
                 s.occupied = false;
                 continue;
             }
+            if (!within_requested_depth(s, env)) continue;
             const auto st = s.transport->publish(env);
             if (st == PublishStatus::Ok) {
                 ++metrics_.conflated_published;
@@ -224,6 +226,17 @@ public:
     [[nodiscard]] const FanoutMetrics& metrics() const noexcept { return metrics_; }
 
 private:
+    [[nodiscard]] static bool within_requested_depth(
+        const SubscriberSlot& subscriber,
+        const md::hotpath::CanonicalEnvelope& env) noexcept {
+        if (env.header.msg_type == md::hotpath::MsgType::EquityL3 ||
+            env.header.msg_type == md::hotpath::MsgType::EquityL3Replace) {
+            return static_cast<std::uint8_t>(subscriber.requested_depth) >=
+                   static_cast<std::uint8_t>(DepthLevel::L3);
+        }
+        return true;
+    }
+
     [[nodiscard]] static bool still_authorized(
         const SubscriberSlot& subscriber,
         const md::hotpath::CanonicalEnvelope& env,

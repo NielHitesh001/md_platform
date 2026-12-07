@@ -209,6 +209,8 @@ void test_socket_sender_resumes_partial_frames_and_suppresses_sigpipe() {
 }
 
 void test_named_shm_exclusive_create_and_short_attach() {
+    assert(!md::dist::detail::shared_region_size_is_valid(16, 1024));
+    assert(md::dist::detail::shared_region_size_is_valid(1024, 1024));
     const std::string name = "/mds_" + std::to_string(::getpid());
     (void)::shm_unlink(name.c_str());
     PosixShmRing<8> creator;
@@ -225,9 +227,20 @@ void test_named_shm_exclusive_create_and_short_attach() {
     (void)::shm_unlink(short_name.c_str());
     const int fd = ::shm_open(short_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     assert(fd >= 0);
-    assert(::ftruncate(fd, 1) == 0);
+    struct RegionHeader {
+        std::uint64_t magic;
+        std::uint32_t wire_version;
+        std::uint32_t ring_capacity;
+    } header{PosixShmRing<1024>::kMagic, md::version::kCanonicalWireVersion, 1024};
+    assert(::ftruncate(fd, static_cast<off_t>(sizeof(RegionHeader))) == 0);
+    void* header_mapping = ::mmap(
+        nullptr, sizeof(header), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    assert(header_mapping != MAP_FAILED);
+    std::memcpy(header_mapping, &header, sizeof(header));
+    assert(::msync(header_mapping, sizeof(header), MS_SYNC) == 0);
+    assert(::munmap(header_mapping, sizeof(header)) == 0);
     ::close(fd);
-    PosixShmRing<8> short_attach;
+    PosixShmRing<1024> short_attach;
     assert(!short_attach.open_named(short_name.c_str(), false));
     assert(::shm_unlink(short_name.c_str()) == 0);
 }

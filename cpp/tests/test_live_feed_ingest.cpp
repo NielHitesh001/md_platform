@@ -195,7 +195,11 @@ void test_recorded_feed_packet_loss_and_recovery() {
     LiveFeedIngestor<PlatformT> ingestor(recorded, itch, *platform);
 
     const std::size_t n = ingestor.poll_moldudp64_batch(16, itch, /*now_ns=*/5'000'000);
-    platform->poll_pending_reorder(5'001'000);
+    const auto reorder_poll_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count()) + 2'000'000;
+    platform->poll_pending_reorder(reorder_poll_ns);
     assert(n == 4);
     assert(recorded.dropped_count() == 1);
     assert(replay.requests == 1);

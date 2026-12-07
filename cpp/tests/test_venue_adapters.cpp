@@ -222,7 +222,7 @@ void test_itch_adapter_and_platform_integration() {
     assert(driver.metrics().messages_decoded == 2);
     assert(driver.metrics().unsupported_messages == 1);
     assert(driver.metrics().malformed_packets == 0);
-    platform.poll_pending_reorder(1'004'000);
+    platform.poll_pending_reorder(2'003'000);
 
     // Verify L2 book inside TickerPlantPartition reflects 100 - 40 = 60 remaining at $150.25
     CanonicalEnvelope snap_env{};

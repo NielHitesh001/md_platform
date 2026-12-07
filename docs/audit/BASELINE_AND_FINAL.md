@@ -10,7 +10,11 @@ SIGTERM completes with exit status 0 after the graceful drain attempt. If archiv
 
 ## Feed correctness follow-up
 
-The feed owner holds sequence gaps inside a 64-packet reorder window for 100 ns of feed time, then releases the oldest buffered packet and declares any remaining gap. The runtime polls the holdback timer every loop. MoldUDP64 session changes reset the sequence baseline and clear pending packets; jumps larger than one million sequences also resynchronize. These bounds are chosen to keep memory fixed and recovery latency bounded.
+The feed owner holds sequence gaps inside a 64-packet reorder window for 100 μs of local feed time, then releases the oldest buffered packet and declares any remaining gap. The runtime polls the holdback timer every loop. MoldUDP64 session changes reset the sequence baseline and clear pending packets; jumps larger than one million sequences also resynchronize. When the pending window fills, it drains the oldest packet before handling the next packet; otherwise the first packet beyond the window can advance the sequence and strand all buffered packets as stale. The holdback accommodates the tested 40 μs paced reorder burst while limiting delay after a genuinely missing packet.
+
+## Entitlement depth behavior
+
+The distribution bus does not build L1 or L2 views from L3 order events. An L1-entitled subscriber therefore receives no `EquityL3` or `EquityL3Replace` events; those events are filtered rather than forwarding deeper data. Other supported event types continue through normal entitlement and asset-class checks. The regression `test_l1_subscriber_does_not_receive_l3_equity_events` verifies this behavior. L1/L2 projection remains a known limitation until a bounded view-construction layer is added.
 
 Sequence gaps now create a venue-level stale range and replay request with instrument ID 0 because the missing message's instrument is unknown. A recovery sequence that does not cover the range is counted as rejected. Recovery updates are treated as book snapshots and replace the instrument's prior L2 state. ITCH Delete, attributed Add, execution-with-price, and Replace are decoded; Replace uses a distinct canonical message type carrying old and new order state. ITCH and LSE order tables reuse tombstones with bounded probing and expose overflow counts.
 
@@ -65,7 +69,7 @@ The workflow triggers on both `push` and `pull_request`. This report has no host
 | README strict C++ single-file build (`c++ -std=c++20 -O3 -Wall -Wextra -Werror ... md_runtime_main.cpp`) | PASS | PASS | Single-file command links successfully; final also adds `-Wshadow -Wconversion -Wpedantic` |
 | `./build/md_runtime --version` | PASS | PASS | version is `1.0.0`, contract `v1.0`, wire `v1` |
 | `./build/md_runtime --oneshot --metrics` | NOT RUN | PASS | starts HTTP and exits; no feed packets required |
-| `python3 cpp/tests/run_regression_suite.py` | PASS (18 at baseline) | PASS (21 current) | Latest local run worst benchmark delta +30.29%, within the +35% gate. |
+| `python3 cpp/tests/run_regression_suite.py` | PASS (18 at baseline) | PASS (21 current + real-runtime integration) | Five follow-up gate runs worst-case deltas: min +29.76%, median +31.92%, max +32.49%, within the +35% gate. See [FINDING_EVIDENCE.md](FINDING_EVIDENCE.md). |
 | `test_hotpath_allocations.cpp` | NOT PRESENT | PASS locally (macOS counter) | Current regression suite includes 1,000 steady-state iterations on each of two partitions. macOS counts global C++ allocation operators; Linux adds `malloc`/`calloc`/`realloc`/`free` linker wrappers, but that instrumentation awaits Linux CI. |
 | `test_os_affinity.cpp` | NOT PRESENT | PARTIALLY VERIFIED | Compiles on macOS, whose validation-only branch does not assert OS affinity. Linux test pins a worker, performs work, then reads back the mask inside that thread; hosted execution pending. |
 | `test_shutdown_deadline.cpp` | NOT PRESENT | PASS | Child process blocks indefinitely; test asserts exit code 6, the queued/unflushed-data-loss warning, and 100 ms–2 s elapsed time. |

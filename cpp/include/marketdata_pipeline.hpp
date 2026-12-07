@@ -168,10 +168,20 @@ public:
             env.header.venue_seq - arbitrator_.next_expected_seq() > kResyncDistance) {
             reset_feed_session(env.header.venue_seq);
         }
+        // Free a slot before handling a packet that has filled the reorder window.
+        // Otherwise the first packet just outside the window is processed directly,
+        // advances the expected sequence, and makes every buffered packet look stale.
+        if (pending_count_ == kReorderCapacity) {
+            process_oldest_pending();
+            drain_contiguous_pending();
+        }
         if (env.header.venue_seq > arbitrator_.next_expected_seq() &&
             env.header.venue_seq - arbitrator_.next_expected_seq() <= kReorderCapacity &&
             pending_count_ < kReorderCapacity) {
             if (!has_pending_sequence(env.header.venue_seq)) {
+                if (pending_count_ == 0 || now_ns < pending_oldest_time_ns_) {
+                    pending_oldest_time_ns_ = now_ns;
+                }
                 pending_[pending_count_++] = PendingPacket{env, line_flag, now_ns};
             }
             if (now_ns < oldest_pending_time() ||
@@ -191,6 +201,7 @@ public:
         arbitrator_.reset(initial_seq);
         sequence_initialized_ = true;
         pending_count_ = 0;
+        pending_oldest_time_ns_ = 0;
     }
 
     void on_feed_heartbeat(std::uint64_t next_sequence) noexcept {
@@ -227,7 +238,7 @@ public:
 private:
     static constexpr std::size_t kReorderCapacity = 64;
     static constexpr std::uint64_t kResyncDistance = 1'000'000;
-    static constexpr std::uint64_t kReorderWaitNs = 100;
+    static constexpr std::uint64_t kReorderWaitNs = 100'000;
 
     struct PendingPacket {
         md::hotpath::CanonicalEnvelope envelope{};
@@ -243,11 +254,33 @@ private:
     }
 
     [[nodiscard]] std::uint64_t oldest_pending_time() const noexcept {
-        std::uint64_t oldest = pending_[0].queued_ns;
-        for (std::size_t i = 1; i < pending_count_; ++i) {
-            if (pending_[i].queued_ns < oldest) oldest = pending_[i].queued_ns;
+        return pending_oldest_time_ns_;
+    }
+
+    void remove_pending_at(std::size_t index) noexcept {
+        const auto removed_time = pending_[index].queued_ns;
+        pending_[index] = pending_[--pending_count_];
+        if (pending_count_ == 0) {
+            pending_oldest_time_ns_ = 0;
+            return;
         }
-        return oldest;
+        if (removed_time == pending_oldest_time_ns_) {
+            bool still_oldest = false;
+            for (std::size_t i = 0; i < pending_count_; ++i) {
+                if (pending_[i].queued_ns == pending_oldest_time_ns_) {
+                    still_oldest = true;
+                    break;
+                }
+            }
+            if (!still_oldest) {
+                pending_oldest_time_ns_ = pending_[0].queued_ns;
+                for (std::size_t i = 1; i < pending_count_; ++i) {
+                    if (pending_[i].queued_ns < pending_oldest_time_ns_) {
+                        pending_oldest_time_ns_ = pending_[i].queued_ns;
+                    }
+                }
+            }
+        }
     }
 
     void process_oldest_pending() noexcept {
@@ -259,7 +292,7 @@ private:
             }
         }
         const auto packet = pending_[oldest];
-        pending_[oldest] = pending_[--pending_count_];
+        remove_pending_at(oldest);
         process_ordered_packet(packet.envelope, packet.line_flag, packet.queued_ns);
     }
 
@@ -275,7 +308,7 @@ private:
             }
             if (found == pending_count_) return;
             const auto packet = pending_[found];
-            pending_[found] = pending_[--pending_count_];
+            remove_pending_at(found);
             process_ordered_packet(packet.envelope, packet.line_flag, packet.queued_ns);
         }
     }
@@ -646,6 +679,7 @@ private:
     bool sequence_initialized_{false};
     std::array<PendingPacket, kReorderCapacity> pending_{};
     std::size_t pending_count_{0};
+    std::uint64_t pending_oldest_time_ns_{0};
     md::recovery::InstrumentRecoveryTracker<MaxInstruments> recovery_tracker_{};
     RecoveryUpdateQueue<64> recovery_updates_{};
     std::atomic<std::uint64_t> recovery_update_drops_{0};

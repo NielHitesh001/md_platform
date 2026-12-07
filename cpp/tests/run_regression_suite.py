@@ -143,6 +143,10 @@ def main() -> int:
         runtime_bin = tmp_path / "md_runtime"
         compile_and_run(args.cxx, flags, include_dir, runtime_src, runtime_bin, run_binary=False)
         print("[PASS RUNTIME] md_runtime_main.cpp compiled cleanly")
+        subprocess.run(
+            [sys.executable, str(tests_dir / "test_runtime_e2e.py"), "--binary", str(runtime_bin)],
+            check=True,
+        )
 
     measured = parse_metrics(all_outputs)
     if args.update_baselines:

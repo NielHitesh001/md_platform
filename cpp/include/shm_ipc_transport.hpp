@@ -16,6 +16,13 @@
 
 namespace md::dist {
 
+namespace detail {
+[[nodiscard]] constexpr bool shared_region_size_is_valid(
+    std::uint64_t actual_bytes, std::uint64_t required_bytes) noexcept {
+    return actual_bytes >= required_bytes;
+}
+}  // namespace detail
+
 // POSIX shared-memory backing for the frozen ShmRingTransport<RingCap>.
 // Supports both named shm_open() regions and MAP_SHARED|MAP_ANONYMOUS regions for fork().
 template <std::size_t RingCap>
@@ -64,7 +71,9 @@ public:
             return false;
         }
         struct stat st{};
-        if (::fstat(fd, &st) < 0 || st.st_size < static_cast<off_t>(sizeof(SharedRegion))) {
+        if (::fstat(fd, &st) < 0 ||
+            !detail::shared_region_size_is_valid(
+                static_cast<std::uint64_t>(st.st_size), sizeof(SharedRegion))) {
             ::close(fd);
             if (create) (void)::shm_unlink(name);
             return false;
