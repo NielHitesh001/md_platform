@@ -21,6 +21,7 @@ dev = [
 
 [project.scripts]
 marketdata = "marketdata.cli:main"
+marketdata-gui = "marketdata.gui:main"
 
 [build-system]
 requires = ["hatchling"]

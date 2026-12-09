@@ -86,6 +86,22 @@ uv run marketdata ingest --source fred --series CPIAUCSL,GDP
 uv run marketdata validate
 ```
 
+### Simple Desktop GUI
+
+Launch the local desktop app with:
+
+```bash
+uv run marketdata-gui
+```
+
+The **Input** section imports a CSV into the selected canonical table. The
+**Output** section previews stored rows, filters by a security or series ID,
+and copies or saves the result as JSONL or CSV. JSONL keeps one record per line
+with ISO-formatted dates and nulls represented as JSON `null`, which is
+convenient for passing rows into another model. The app uses the same local
+DuckDB and CSV adapter as the CLI; no separate server or credentials are needed
+for local CSV input. The selected Python installation must include Tkinter.
+
 Run the test suite and linter:
 
 ```bash
