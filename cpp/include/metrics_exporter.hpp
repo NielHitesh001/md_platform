@@ -203,6 +203,9 @@ public:
             sink.write_counter(kBucketNames[i], cum);
         }
         sink.write_counter("e2e_latency_count", e2e.count());
+        sink.write_gauge("e2e_latency_clock_realtime", 1.0);
+        sink.write_counter("wire_to_fh_latency_count",
+                           platform.latency_tracker().wire_to_fh().count());
 
         sink.flush();
     }
