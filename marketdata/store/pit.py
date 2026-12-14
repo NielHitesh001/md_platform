@@ -123,8 +123,12 @@ def as_of(
         where = " AND ".join(clauses)
         sql = f"""
             SELECT security_id, date, open, high, low, close, volume, adj_close, source, ingested_at
-            FROM prices_daily
+            FROM prices_daily_history
             WHERE {where}
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY security_id, date
+                ORDER BY ingested_at DESC
+            ) = 1
             ORDER BY security_id, date
         """
         return store.query_pl(sql, params)
