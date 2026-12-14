@@ -252,10 +252,17 @@ def run_profile(binary: Path, root: Path, paced: bool, sanitizer: str, archive_s
         seqs = expected_sequences()
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
             sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 * 1024 * 1024)
-            for seq in seqs:
+            # The burst profile exercises out-of-order delivery. In the
+            # paced profile, preserve wire order so the runtime's stale-event
+            # policy does not turn a timing test into an ordering assertion.
+            send_seqs = sorted(seqs) if paced else seqs
+            for seq in send_seqs:
                 sender.sendto(make_packet(seq), ("127.0.0.1", feed_port))
-                if paced:
-                    time.sleep(0.00004)
+                # Keep the burst reproducible on hosted runners whose UDP
+                # receive buffers are capped below the requested size. The
+                # paced profile remains slower, while the unpaced profile
+                # still exercises a sustained burst without overrunning it.
+                time.sleep(0.0001 if paced else 0.00001)
 
         metrics_url = f"http://127.0.0.1:{metrics_port}/metrics"
         wait_metrics(metrics_url, len(seqs))
