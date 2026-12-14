@@ -381,6 +381,53 @@ void test_itch_replace_updates_book() {
     assert(snap_book.bids[4].price_ns == 101'000'000'000LL);  // 99 is outside top 5
 }
 
+void test_itch_order_table_churn_and_unknown_order() {
+    // 1. 100,000 add/cancel cycles on a 4096-slot table, then execute on a fresh order.
+    Itch50Adapter<4096> itch(/*venue_id=*/1, /*initial_seq=*/1);
+    for (std::uint64_t i = 1; i <= 100'000; ++i) {
+        auto add = encode_itch_add(42, 1'000'000 + i, i, 'B', 100, 1'500'000);
+        const auto r1 = itch.decode_next(add.data(), add.size(), 2'000'000);
+        assert(r1.status == DecodeStatus::Ok);
+
+        auto cancel = encode_itch_delete(42, 1'000'000 + i, i);
+        const auto r2 = itch.decode_next(cancel.data(), cancel.size(), 2'000'000);
+        assert(r2.status == DecodeStatus::Ok);
+    }
+
+    auto fresh_add = encode_itch_add(42, 3'000'000, 999'999, 'B', 100, 1'234'500);
+    const auto ra = itch.decode_next(fresh_add.data(), fresh_add.size(), 3'000'000);
+    assert(ra.status == DecodeStatus::Ok);
+
+    auto fresh_exec = encode_itch_exec(42, 3'001'000, 999'999, 50);
+    const auto re = itch.decode_next(fresh_exec.data(), fresh_exec.size(), 3'001'000);
+    assert(re.status == DecodeStatus::Ok);
+    const auto exec_payload = re.envelope.get_payload<EquityL3Payload>();
+    assert(exec_payload.price_ns == 123'450'000'000LL);
+
+    // 2. Execute on an unknown order must increment unknown_order_count and never emit price 0.
+    FeedSessionDriver driver(itch);
+    auto unk_exec = encode_itch_exec(42, 3'002'000, 777'777'777, 10);
+    std::size_t emitted = 0;
+    (void)driver.process_datagram(
+        unk_exec.data(), unk_exec.size(), 3'002'000,
+        [&](const CanonicalEnvelope&) { ++emitted; });
+    assert(emitted == 0);
+    assert(itch.unknown_order_count() == 1);
+    assert(driver.metrics().unknown_orders == 1);
+
+    // 3. Full table on insert increments table_full_count and flags the envelope without overwriting.
+    Itch50Adapter<4> small_itch(/*venue_id=*/1, /*initial_seq=*/1);
+    for (std::uint64_t i = 1; i <= 4; ++i) {
+        auto a = encode_itch_add(42, 1'000'000, i, 'B', 100, 1'000'000);
+        assert(small_itch.decode_next(a.data(), a.size(), 1'000'000).status == DecodeStatus::Ok);
+    }
+    auto a5 = encode_itch_add(42, 1'000'000, 5, 'B', 100, 1'010'000);
+    const auto r5 = small_itch.decode_next(a5.data(), a5.size(), 1'000'000);
+    assert(r5.status == DecodeStatus::Ok);
+    assert((r5.envelope.header.flags & kFlagStale) != 0);
+    assert(small_itch.table_full_count() == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -388,6 +435,7 @@ int main() {
     test_mdp3_adapter();
     test_itch_unsupported_message_no_false_gap();
     test_itch_replace_updates_book();
+    test_itch_order_table_churn_and_unknown_order();
     std::cout << "All C++20 venue protocol adapter checks passed!\n";
     return 0;
 }

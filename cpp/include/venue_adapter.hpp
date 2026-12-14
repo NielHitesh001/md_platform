@@ -19,12 +19,16 @@ struct DecodeResult {
     DecodeStatus status{DecodeStatus::NeedMoreData};
     std::size_t bytes_consumed{0};
     md::hotpath::CanonicalEnvelope envelope{};
+    bool unknown_order{false};
+    bool order_table_full{false};
 };
 
 struct AdapterMetrics {
     std::uint64_t messages_decoded{0};
     std::uint64_t unsupported_messages{0};
     std::uint64_t malformed_packets{0};
+    std::uint64_t unknown_orders{0};
+    std::uint64_t order_table_full{0};
 };
 
 // Endian-safe, strict-aliasing-safe binary readers (zero allocation, noexcept).
@@ -154,6 +158,12 @@ public:
         std::size_t emitted = 0;
         while (offset < len) {
             const auto res = adapter_.decode_next(data + offset, len - offset, nic_ingest_ts_ns);
+            if (res.unknown_order) {
+                ++metrics_.unknown_orders;
+            }
+            if (res.order_table_full) {
+                ++metrics_.order_table_full;
+            }
             if (res.status == DecodeStatus::Ok) {
                 ++metrics_.messages_decoded;
                 emit(res.envelope);
