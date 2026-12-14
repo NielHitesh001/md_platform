@@ -11,6 +11,7 @@
 
 ```bash
 mkdir -p build
+# shellcheck disable=SC2046
 c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include \
     cpp/src/md_runtime_main.cpp $(curl-config --libs) -o build/md_runtime
 

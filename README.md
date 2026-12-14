@@ -18,6 +18,7 @@ Low-latency C++20 market data collection, normalization, recovery, and distribut
 ```bash
 # 1. Build md_runtime (Release, C++20)
 mkdir -p build
+# shellcheck disable=SC2046
 c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include \
     cpp/src/md_runtime_main.cpp $(curl-config --libs) -o build/md_runtime
 
