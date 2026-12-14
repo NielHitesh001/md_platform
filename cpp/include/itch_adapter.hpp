@@ -136,16 +136,24 @@ public:
             const std::uint32_t shares = read_be32(body + 27);
             const std::int64_t price_ns = static_cast<std::int64_t>(read_be32(body + 31)) * 100'000LL;
 
-            std::int64_t unused_px = 0;
+            std::int64_t old_px = 0;
             std::uint8_t side = 0;
-            std::uint32_t unused_shares = 0;
-            lookup_order(orig_ref, unused_px, side, unused_shares);
+            std::uint32_t old_shares = 0;
+            if (!lookup_order(orig_ref, old_px, side, old_shares) || old_shares == 0) {
+                DecodeResult skipped{};
+                skipped.status = DecodeStatus::UnsupportedMessage;
+                skipped.bytes_consumed = frame_bytes;
+                skipped.envelope.header.venue_seq = seq;
+                return skipped;
+            }
+            reduce_order_shares(orig_ref, old_shares);
             track_order(new_ref, price_ns, side, shares);
             return DecodeResult{
                 .status = DecodeStatus::Ok,
                 .bytes_consumed = frame_bytes,
                 .envelope = make_equity_env(locate, seq, exch_ts, nic_ingest_ts_ns,
-                                            new_ref, price_ns, shares, side, /*action=*/1),
+                                            new_ref, price_ns, shares, side, /*action=*/1,
+                                            old_px, old_shares),
             };
         }
 
@@ -222,7 +230,9 @@ private:
         std::int64_t price_ns,
         std::uint32_t shares,
         std::uint8_t side,
-        std::uint8_t action) noexcept {
+        std::uint8_t action,
+        std::int64_t old_price_ns = 0,
+        std::uint32_t old_size = 0) noexcept {
         md::hotpath::CanonicalEnvelope env{};
         env.header.msg_type = md::hotpath::MsgType::EquityL3;
         env.header.asset_class = md::hotpath::AssetClass::Equity;
@@ -236,6 +246,8 @@ private:
             .size = shares,
             .side = side,
             .action = action,
+            .old_price_ns = old_price_ns,
+            .old_size = old_size,
         });
         return env;
     }
