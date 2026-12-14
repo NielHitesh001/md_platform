@@ -16,9 +16,20 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace md::ingest {
+
+[[nodiscard]] inline std::uint64_t realtime_now_ns() noexcept {
+    timespec ts{};
+    if (::clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0;
+    }
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+           static_cast<std::uint64_t>(ts.tv_nsec);
+}
 
 struct DatagramPacket {
     const std::byte* data{nullptr};
@@ -121,6 +132,22 @@ public:
         if (::setsockopt(fd_, SOL_SOCKET, SO_RXQ_OVFL, &ovfl, sizeof(ovfl)) < 0) {
             std::fprintf(stderr,
                          "[WARN] UdpDatagramSource: setsockopt(SO_RXQ_OVFL) failed: %s\n",
+                         std::strerror(errno));
+        }
+#endif
+
+#ifdef SO_TIMESTAMPNS
+        int ts_en = 1;
+        if (::setsockopt(fd_, SOL_SOCKET, SO_TIMESTAMPNS, &ts_en, sizeof(ts_en)) < 0) {
+            std::fprintf(stderr,
+                         "[WARN] UdpDatagramSource: setsockopt(SO_TIMESTAMPNS) failed: %s\n",
+                         std::strerror(errno));
+        }
+#elif defined(SO_TIMESTAMP)
+        int ts_en = 1;
+        if (::setsockopt(fd_, SOL_SOCKET, SO_TIMESTAMP, &ts_en, sizeof(ts_en)) < 0) {
+            std::fprintf(stderr,
+                         "[WARN] UdpDatagramSource: setsockopt(SO_TIMESTAMP) failed: %s\n",
                          std::strerror(errno));
         }
 #endif
@@ -241,7 +268,7 @@ public:
         iov.iov_base = buf;
         iov.iov_len = buf_cap;
 
-        alignas(cmsghdr) std::array<std::byte, 64> cbuf{};
+        alignas(cmsghdr) std::array<std::byte, 128> cbuf{};
         msghdr msg{};
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
@@ -258,9 +285,11 @@ public:
         }
         if (n == 0) return false;
 
-#ifdef SO_RXQ_OVFL
+        std::uint64_t ingest_ts_ns = 0;
+        bool have_kernel_ts = false;
         for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
              cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+#ifdef SO_RXQ_OVFL
             if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_RXQ_OVFL &&
                 cmsg->cmsg_len >= CMSG_LEN(sizeof(std::uint32_t))) {
                 std::uint32_t total_ovfl = 0;
@@ -270,14 +299,39 @@ public:
                 }
                 last_os_ovfl_ = total_ovfl;
             }
-        }
 #endif
+#ifdef SCM_TIMESTAMPNS
+            if (!have_kernel_ts && cmsg->cmsg_level == SOL_SOCKET &&
+                cmsg->cmsg_type == SCM_TIMESTAMPNS &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(timespec))) {
+                timespec ts{};
+                std::memcpy(&ts, CMSG_DATA(cmsg), sizeof(ts));
+                ingest_ts_ns = static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+                               static_cast<std::uint64_t>(ts.tv_nsec);
+                have_kernel_ts = true;
+            }
+#endif
+#ifdef SCM_TIMESTAMP
+            if (!have_kernel_ts && cmsg->cmsg_level == SOL_SOCKET &&
+                cmsg->cmsg_type == SCM_TIMESTAMP &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(timeval))) {
+                timeval tv{};
+                std::memcpy(&tv, CMSG_DATA(cmsg), sizeof(tv));
+                ingest_ts_ns = static_cast<std::uint64_t>(tv.tv_sec) * 1'000'000'000ULL +
+                               static_cast<std::uint64_t>(tv.tv_usec) * 1'000ULL;
+                have_kernel_ts = true;
+            }
+#endif
+        }
+        if (!have_kernel_ts) {
+            ingest_ts_ns = realtime_now_ns();
+        }
 
         out_pkt = DatagramPacket{
             .data = buf,
             .size = static_cast<std::size_t>(n),
             .line_flag = line_flag_,
-            .nic_ingest_ts_ns = ++synthetic_nic_ts_ns_,
+            .nic_ingest_ts_ns = ingest_ts_ns,
         };
         return true;
     }
@@ -350,7 +404,6 @@ private:
     std::uint32_t last_os_ovfl_{0};
 #endif
     std::uint64_t recv_error_count_{0};
-    std::uint64_t synthetic_nic_ts_ns_{1'000'000'000ULL};
 };
 
 // Configurable deterministic packet-loss, burst-loss, reorder, and duplication profile.
@@ -652,6 +705,9 @@ public:
                 pkt.nic_ingest_ts_ns,
                 [&](const md::hotpath::CanonicalEnvelope& env) noexcept {
                     platform_.on_feed_packet(env, pkt.line_flag, now_ns);
+                },
+                [&](std::uint64_t skipped_seq) noexcept {
+                    platform_.on_skipped_sequence(skipped_seq, pkt.line_flag);
                 });
             stats_.envelopes_forwarded += n;
             total_envelopes += n;
@@ -722,6 +778,9 @@ public:
                 pkt.nic_ingest_ts_ns,
                 [&](const md::hotpath::CanonicalEnvelope& env) noexcept {
                     platform_.on_feed_packet(env, pkt.line_flag, now_ns);
+                },
+                [&](std::uint64_t skipped_seq) noexcept {
+                    platform_.on_skipped_sequence(skipped_seq, pkt.line_flag);
                 });
             if (driver_.metrics().malformed_packets > prev_malformed) {
                 stats_.parse_errors += (driver_.metrics().malformed_packets - prev_malformed);
@@ -743,10 +802,7 @@ public:
             if (!udp_source.wait_readable(poll_timeout_ms)) {
                 continue;
             }
-            const auto now_ns = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch())
-                    .count());
+            const std::uint64_t now_ns = realtime_now_ns();
             (void)poll_moldudp64_batch(batch_size, mold_adapter, now_ns);
             stats_.packets_dropped_os = udp_source.os_packets_dropped();
             stats_.recv_errors = udp_source.recv_error_count();

@@ -20,6 +20,7 @@ MACRO_SCHEMA: dict[str, pl.DataType] = {
     "value": pl.Float64,
     "released_at": pl.Datetime("us", "UTC"),
     "source": pl.Utf8,
+    "release_timing_unknown": pl.Boolean,
 }
 
 
@@ -91,6 +92,8 @@ class FredAdapter(BaseAdapter):
         *,
         observation_start: date | None = None,
         observation_end: date | None = None,
+        realtime_start: date | None = None,
+        realtime_end: date | None = None,
     ) -> AdapterResult:
         """Fetch macro observations for ``series_ids`` into canonical ``macro_series``."""
         if self.config.fred_api_key is None:
@@ -110,6 +113,8 @@ class FredAdapter(BaseAdapter):
                     "series_id": series_id,
                     "api_key": api_key,
                     "file_type": "json",
+                    "realtime_start": (realtime_start or date(1776, 7, 4)).isoformat(),
+                    "realtime_end": (realtime_end or date(9999, 12, 31)).isoformat(),
                 }
                 if observation_start is not None:
                     params["observation_start"] = observation_start.isoformat()
@@ -143,25 +148,49 @@ class FredAdapter(BaseAdapter):
                     try:
                         obs_date = date.fromisoformat(obs_date_str)
                         value = float(val_str)
+                        release_timing_unknown = False
                         if obs.get("released_at"):
                             released_at = _parse_release_ts(str(obs["released_at"]))
-                        elif release_timestamps:
-                            # First release timestamp on or after observation_date
-                            matching = [
-                                ts for ts in release_timestamps if ts.date() >= obs_date
-                            ]
-                            released_at = (
-                                matching[0] if matching else release_timestamps[-1]
-                            )
                         elif obs.get("realtime_start"):
                             rt = date.fromisoformat(str(obs["realtime_start"]))
-                            released_at = datetime(
-                                rt.year, rt.month, rt.day, 23, 59, 59, tzinfo=UTC
+                            matching_rt = [
+                                ts for ts in release_timestamps if ts.date() == rt
+                            ]
+                            released_at = (
+                                matching_rt[0]
+                                if matching_rt
+                                else datetime(rt.year, rt.month, rt.day, 23, 59, 59, tzinfo=UTC)
                             )
                         else:
-                            released_at = datetime(
-                                obs_date.year, obs_date.month, obs_date.day, 23, 59, 59, tzinfo=UTC
+                            release_timing_unknown = True
+                            issues.append(
+                                QualityIssue(
+                                    table_name="macro_series",
+                                    rule_name="fred_unknown_release_timing",
+                                    offending_key=f"{series_id}|{obs_date_str}",
+                                    reason=(
+                                        "missing released_at and realtime_start; "
+                                        "release timing unknown"
+                                    ),
+                                )
                             )
+                            if release_timestamps:
+                                matching = [
+                                    ts for ts in release_timestamps if ts.date() >= obs_date
+                                ]
+                                released_at = (
+                                    matching[0] if matching else release_timestamps[-1]
+                                )
+                            else:
+                                released_at = datetime(
+                                    obs_date.year,
+                                    obs_date.month,
+                                    obs_date.day,
+                                    23,
+                                    59,
+                                    59,
+                                    tzinfo=UTC,
+                                )
                         rows.append(
                             {
                                 "series_id": series_id,
@@ -169,6 +198,7 @@ class FredAdapter(BaseAdapter):
                                 "value": value,
                                 "released_at": released_at,
                                 "source": self.source_name,
+                                "release_timing_unknown": release_timing_unknown,
                             }
                         )
                     except (TypeError, ValueError) as exc:

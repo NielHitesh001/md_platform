@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -227,3 +228,102 @@ def test_http_retries_transient_server_failure_and_transport_error() -> None:
     assert response.status_code == 200
     assert attempts == 3
     assert delays == [0.25, 0.5]
+
+
+def test_fred_no_lookahead_with_vintages_and_unknown_timing(monkeypatch, tmp_path: Path) -> None:
+    from marketdata.store.duckdb_store import MarketDataStore
+
+    monkeypatch.setenv("FRED_API_KEY", "test-fred-key")
+    seen_obs_params: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/series/release"):
+            return httpx.Response(200, json={"releases": [{"id": 10}]})
+        if path.endswith("/release/dates"):
+            return httpx.Response(
+                200,
+                json={"release_dates": [{"date": "2024-01-11"}, {"date": "2024-02-13"}]},
+            )
+        if path.endswith("/series/observations"):
+            seen_obs_params.append(dict(request.url.params))
+            return httpx.Response(
+                200,
+                json={
+                    "observations": [
+                        {
+                            "date": "2024-01-01",
+                            "value": "308.4",
+                            "realtime_start": "2024-02-13",
+                            "realtime_end": "2024-03-11",
+                        },
+                        {
+                            "date": "2024-01-01",
+                            "value": "308.6",
+                            "realtime_start": "2024-03-12",
+                            "realtime_end": "9999-12-31",
+                        },
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = FredAdapter(MarketDataConfig(), client=client).fetch(["CPIAUCSL"])
+
+    assert seen_obs_params, "expected /series/observations request"
+    assert "realtime_start" in seen_obs_params[0]
+    assert "realtime_end" in seen_obs_params[0]
+
+    with MarketDataStore(tmp_path / "fred_pit.duckdb") as store:
+        store.init_schema()
+        store.upsert_df("macro_series", result.data, list(result.key_columns))
+
+        # Before first real-time date (e.g. Jan 15, after Jan 11 release_date): must NOT be visible!
+        jan_res = store.as_of(
+            "macro_series", datetime(2024, 1, 15, 0, 0, tzinfo=UTC), series_id="CPIAUCSL"
+        )
+        assert jan_res.height == 0
+
+        # After Feb 13 release, before Mar 12 revision: must return 308.4
+        feb_res = store.as_of(
+            "macro_series", datetime(2024, 2, 14, 0, 0, tzinfo=UTC), series_id="CPIAUCSL"
+        )
+        assert feb_res["value"].to_list() == [308.4]
+
+        # After Mar 12 revision: must return 308.6
+        mar_res = store.as_of(
+            "macro_series", datetime(2024, 3, 13, 0, 0, tzinfo=UTC), series_id="CPIAUCSL"
+        )
+        assert mar_res["value"].to_list() == [308.6]
+
+
+def test_fred_heuristic_only_logs_quality_issue_and_excluded_by_as_of(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from marketdata.store.duckdb_store import MarketDataStore
+
+    monkeypatch.setenv("FRED_API_KEY", "test-fred-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/series/release"):
+            return httpx.Response(200, json={"releases": [{"id": 10}]})
+        if request.url.path.endswith("/release/dates"):
+            return httpx.Response(200, json={"release_dates": [{"date": "2024-01-11"}]})
+        return httpx.Response(
+            200,
+            json={"observations": [{"date": "2024-01-01", "value": "308.4"}]},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = FredAdapter(MarketDataConfig(), client=client).fetch(["CPIAUCSL"])
+    assert any(i.rule_name == "fred_unknown_release_timing" for i in result.report.issues)
+    assert result.data["release_timing_unknown"].to_list() == [True]
+
+    with MarketDataStore(tmp_path / "fred_unknown.duckdb") as store:
+        store.init_schema()
+        store.upsert_df("macro_series", result.data, list(result.key_columns))
+        res = store.as_of(
+            "macro_series", datetime(2025, 1, 1, 0, 0, tzinfo=UTC), series_id="CPIAUCSL"
+        )
+        assert res.height == 0

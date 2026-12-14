@@ -30,6 +30,21 @@ CORE_TABLE_DDL: dict[str, str] = {
             PRIMARY KEY (security_id, date)
         );
     """,
+    "prices_daily_history": """
+        CREATE TABLE IF NOT EXISTS prices_daily_history (
+            security_id VARCHAR NOT NULL,
+            date DATE NOT NULL,
+            open DOUBLE NOT NULL,
+            high DOUBLE NOT NULL,
+            low DOUBLE NOT NULL,
+            close DOUBLE NOT NULL,
+            volume DOUBLE NOT NULL,
+            adj_close DOUBLE,
+            source VARCHAR NOT NULL,
+            ingested_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (security_id, date, ingested_at)
+        );
+    """,
     "corporate_actions": """
         CREATE TABLE IF NOT EXISTS corporate_actions (
             security_id VARCHAR NOT NULL,
@@ -67,6 +82,7 @@ CORE_TABLE_DDL: dict[str, str] = {
             value DOUBLE NOT NULL,
             released_at TIMESTAMPTZ NOT NULL,
             source VARCHAR NOT NULL,
+            release_timing_unknown BOOLEAN NOT NULL DEFAULT FALSE,
             PRIMARY KEY (series_id, observation_date, released_at)
         );
     """,

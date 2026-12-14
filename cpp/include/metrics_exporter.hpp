@@ -183,6 +183,7 @@ public:
         sink.write_counter("archive_segments_flushed_total", snap.archive_stats.segments_flushed);
         sink.write_counter("archive_bytes_uploaded_total", snap.archive_stats.bytes_uploaded);
         sink.write_counter("archive_upload_failures_total", snap.archive_stats.upload_failures);
+        sink.write_counter("archive_push_failures_total", platform.archive_push_failures());
         sink.write_counter("archive_rate_limit_deferrals_total",
                            snap.archive_stats.rate_limit_deferrals);
 
@@ -202,6 +203,9 @@ public:
             sink.write_counter(kBucketNames[i], cum);
         }
         sink.write_counter("e2e_latency_count", e2e.count());
+        sink.write_gauge("e2e_latency_clock_realtime", 1.0);
+        sink.write_counter("wire_to_fh_latency_count",
+                           platform.latency_tracker().wire_to_fh().count());
 
         sink.flush();
     }

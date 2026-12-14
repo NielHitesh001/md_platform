@@ -205,3 +205,117 @@ def test_upsert_is_idempotent(tmp_path: Path) -> None:
 
         res = store.query_pl("SELECT * FROM securities")
         assert res.height == 1
+
+
+def test_prices_daily_reingest_preserves_pit_history(tmp_path: Path) -> None:
+    t1 = datetime(2024, 1, 4, 18, 0, tzinfo=UTC)
+    t_query_mid = datetime(2024, 1, 5, 12, 0, tzinfo=UTC)
+    t2 = datetime(2024, 1, 6, 18, 0, tzinfo=UTC)
+    t_query_after = datetime(2024, 1, 7, 12, 0, tzinfo=UTC)
+
+    df1 = pl.DataFrame(
+        {
+            "security_id": ["AAPL"],
+            "date": [date(2024, 1, 4)],
+            "open": [180.0],
+            "high": [185.0],
+            "low": [179.0],
+            "close": [182.0],
+            "volume": [1_000_000.0],
+            "adj_close": [182.0],
+            "source": ["csv"],
+            "ingested_at": [t1],
+        }
+    )
+    # Identical payload re-ingested at t2
+    df2_identical = df1.with_columns(pl.lit(t2).alias("ingested_at"))
+    # Corrected close re-ingested at t2
+    df2_corrected = df2_identical.with_columns(pl.lit(183.5).alias("close"))
+
+    # (a) Re-ingesting identical data must leave as_of unchanged at every timestamp
+    with MarketDataStore(tmp_path / "pit_idem.duckdb") as store:
+        store.init_schema()
+        store.upsert_df("prices_daily", df1, ["security_id", "date"])
+        assert store.as_of("prices_daily", t_query_mid, security_id="AAPL").height == 1
+
+        store.upsert_df("prices_daily", df2_identical, ["security_id", "date"])
+        mid_res = store.as_of("prices_daily", t_query_mid, security_id="AAPL")
+        assert mid_res.height == 1
+        assert mid_res["close"].to_list() == [182.0]
+
+    # (b) Re-ingesting with a corrected close preserves old value before t2 and new value after t2
+    with MarketDataStore(tmp_path / "pit_corr.duckdb") as store:
+        store.init_schema()
+        store.upsert_df("prices_daily", df1, ["security_id", "date"])
+        store.upsert_df("prices_daily", df2_corrected, ["security_id", "date"])
+
+        before_corr = store.as_of("prices_daily", t_query_mid, security_id="AAPL")
+        assert before_corr.height == 1
+        assert before_corr["close"].to_list() == [182.0]
+
+        after_corr = store.as_of("prices_daily", t_query_after, security_id="AAPL")
+        assert after_corr.height == 1
+        assert after_corr["close"].to_list() == [183.5]
+
+
+def test_prices_daily_history_migration(tmp_path: Path) -> None:
+    import duckdb
+
+    db_path = tmp_path / "legacy.duckdb"
+    t1 = datetime(2024, 1, 4, 18, 0, tzinfo=UTC)
+    t2 = datetime(2024, 1, 6, 18, 0, tzinfo=UTC)
+
+    # Simulate a legacy database that only has prices_daily (no prices_daily_history).
+    conn = duckdb.connect(str(db_path))
+    conn.execute("SET TimeZone = 'UTC'")
+    conn.execute(
+        """
+        CREATE TABLE prices_daily (
+            security_id VARCHAR NOT NULL,
+            date DATE NOT NULL,
+            open DOUBLE NOT NULL,
+            high DOUBLE NOT NULL,
+            low DOUBLE NOT NULL,
+            close DOUBLE NOT NULL,
+            volume DOUBLE NOT NULL,
+            adj_close DOUBLE,
+            source VARCHAR NOT NULL,
+            ingested_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (security_id, date)
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO prices_daily VALUES
+        ('AAPL', '2024-01-04', 180.0, 185.0, 179.0, 182.0, 1000000.0, 182.0, 'csv', ?)
+        """,
+        [t1],
+    )
+    conn.close()
+
+    with MarketDataStore(db_path) as store:
+        store.init_schema()
+        migrated = store.as_of("prices_daily", datetime(2024, 1, 5, 12, 0, tzinfo=UTC))
+        assert migrated.height == 1
+        assert migrated["close"].to_list() == [182.0]
+
+        df_corr = pl.DataFrame(
+            {
+                "security_id": ["AAPL"],
+                "date": [date(2024, 1, 4)],
+                "open": [180.0],
+                "high": [185.0],
+                "low": [179.0],
+                "close": [184.0],
+                "volume": [1_000_000.0],
+                "adj_close": [184.0],
+                "source": ["csv"],
+                "ingested_at": [t2],
+            }
+        )
+        store.upsert_df("prices_daily", df_corr, ["security_id", "date"])
+        before = store.as_of("prices_daily", datetime(2024, 1, 5, 12, 0, tzinfo=UTC))
+        after = store.as_of("prices_daily", datetime(2024, 1, 7, 12, 0, tzinfo=UTC))
+        assert before["close"].to_list() == [182.0]
+        assert after["close"].to_list() == [184.0]

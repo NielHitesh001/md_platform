@@ -505,6 +505,7 @@ int main(int argc, char** argv) {
         for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
             platform->poll_distribution(p, ts + 1000, [](const md::hotpath::CanonicalEnvelope&) noexcept {});
         }
+        platform->poll_archival(ts + 1000);
         if (log_lvl <= LogLevel::Info) {
             std::cout << "[INFO] Replayed file=" << replay_file
                       << " packets=" << rec_ingestor->stats().packets_received
@@ -526,16 +527,14 @@ int main(int argc, char** argv) {
                                    std::memory_order_release);
             if (cfg.feed_port > 0) {
                 if (udp_rx->wait_readable(100)) {
-                    const auto now_ns = static_cast<std::uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count());
+                    const std::uint64_t now_ns = md::ingest::realtime_now_ns();
                     (void)ingestor->poll_moldudp64_batch(64, *itch, now_ns);
                     ingestor->sync_udp_stats(*udp_rx);
                     for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
                         platform->poll_distribution(
                             p, now_ns, [](const md::hotpath::CanonicalEnvelope&) noexcept {});
                     }
+                    platform->poll_archival(now_ns);
                     unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
                                            std::memory_order_release);
                 }
@@ -559,10 +558,7 @@ int main(int argc, char** argv) {
     md::runtime::ShutdownDeadline shutdown_deadline(
         std::chrono::milliseconds(cfg.force_exit_timeout_ms));
     const auto drain = platform->graceful_shutdown_drain(
-        static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count()),
+        md::ingest::realtime_now_ns(),
         [](const md::hotpath::CanonicalEnvelope&) noexcept {},
         [](const md::hotpath::CanonicalEnvelope&) noexcept {});
     http_srv.stop();

@@ -22,6 +22,7 @@ This document freezes the core binary, memory, and extension-point contracts for
   - Sequence tracking: `venue_seq` (arbitrated A/B) and `partition_seq` (per-partition monotonic).
   - Explicit state flags: `kFlagLineA`, `kFlagLineB`, `kFlagRecovered`, `kFlagStale`.
 - `CanonicalEnvelope`: Cache-line aligned (`alignas(64)`), trivially copyable, 64-byte inline payload buffer.
+  - `EquityL3Payload` (40 bytes within the 64-byte inline payload buffer): includes `old_price_ns` and `old_size` so a single `action=1` (Modify/Replace) envelope can remove the replaced order's prior level contribution and add the new level contribution without splitting one MoldUDP64 sequence into two envelopes.
 
 ---
 
