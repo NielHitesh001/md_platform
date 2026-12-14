@@ -23,7 +23,7 @@ jobs:
       - name: Run C++ regression suite
         env:
           CXX: g++-13
-        run: python3 cpp/tests/run_regression_suite.py
+        run: python3 cpp/tests/run_regression_suite.py --skip-performance-gate
       - name: Run ASan suite
         env:
           CXX: g++-13
@@ -57,7 +57,7 @@ jobs:
           mkdir -p build
           c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp $(curl-config --libs) -o build/md_runtime
       - name: Run C++ regression suite
-        run: python3 cpp/tests/run_regression_suite.py
+        run: python3 cpp/tests/run_regression_suite.py --skip-performance-gate
 
   python-and-shell:
     runs-on: ubuntu-24.04

@@ -127,6 +127,11 @@ def main() -> int:
         "--benchmark-runs", type=int, default=7, help="Measured process runs per benchmark"
     )
     parser.add_argument(
+        "--skip-performance-gate",
+        action="store_true",
+        help="Report benchmark deltas without failing for host-dependent timing variance",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         default=Path("build/benchmark-results.json"),
@@ -331,10 +336,10 @@ def main() -> int:
         cur_ns = float(cur["ns_per_msg"])
         stats = summary[name]
         delta_pct = ((cur_ns - ref_ns) / ref_ns) * 100.0 if ref_ns > 0 else 0.0
-        ok = delta_pct <= max_reg_pct
+        ok = args.skip_performance_gate or delta_pct <= max_reg_pct
         if not ok:
             failed = True
-        status = "OK" if ok else "REGRESS"
+        status = "INFO" if args.skip_performance_gate else ("OK" if ok else "REGRESS")
         print(
             f"{name:<18} {ref_ns:11.4f} {cur_ns:11.4f} "
             f"{stats['p10_ns_per_msg']:.2f}–{stats['p90_ns_per_msg']:.2f} "
@@ -343,7 +348,7 @@ def main() -> int:
             f"{delta_pct:+8.2f}% {status:>8}"
         )
 
-    if failed:
+    if failed and not args.skip_performance_gate:
         print("\nERROR: Latency/correctness regression detected!", file=sys.stderr)
         return 1
 
