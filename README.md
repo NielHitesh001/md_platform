@@ -11,7 +11,7 @@ Low-latency C++20 market data collection, normalization, recovery, and distribut
 - **Deterministic Hot Path**: Lock-free SPSC rings, cache-line-aligned `CanonicalEnvelope` (128B), and hot-symbol fast-lane routing (`hot_symbol_isolation.hpp`). The runtime currently has no per-partition worker threads. In `test_hotpath_allocations.cpp`, the counter covers 1,000 steady-state iterations each of `SpscRingBuffer::try_push`, `SpscRingBuffer::try_pop`, `CanonicalEnvelope::set_payload<EquityL3Payload>`, and `TickerPlantPartition::process` on two routed partitions. It counts global C++ `operator new` calls on both platforms, plus calls to `malloc`, `calloc`, `realloc`, and `free` via GNU ld `--wrap` on Linux. macOS supports platform-specific dyld or malloc-zone interposition, but this test does not install those invasive hooks; it counts global C++ allocation operators only. Result: zero allocations observed in these paths under this counter; this says nothing about untested paths.
 - **Gap Detection & Recovery**: Sequence gap detection, `kFlagStale` marking, replay requests (`IReplayClient`), and reconciliation (`recovery_engine.hpp`).
 - **Runtime (`md_runtime`)**: Strict `key = value` configuration and CPU/NUMA assignment validation, embedded `/healthz`, `/readyz`, and Prometheus `/metrics` HTTP server (`runtime_http_server.hpp`), and `SIGTERM`/`SIGINT` drain. There are no per-partition worker threads. On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured.
-- **Distribution & Archival**: Shared-memory IPC transport (`shm_ipc_transport.hpp`), conflation (`conflation_engine.hpp`), entitlements (`entitlements_gateway.hpp`), and a rate-limited S3 sink interface (`s3_object_sink.hpp`). The bundled runtime's archival transport rejects uploads and its replay client only logs requests; external persistence and replay are not production-ready.
+- **Distribution & Archival**: Shared-memory IPC transport (`shm_ipc_transport.hpp`), conflation (`conflation_engine.hpp`), entitlements (`entitlements_gateway.hpp`), and a rate-limited S3 sink (`s3_object_sink.hpp`) backed by libcurl SigV4. S3 uploads are locally integration-tested against Moto; AWS or another remote object store has not been verified. Local timestamped MoldUDP64 file replay supports pacing and SIGUSR1 pause/resume. The separate exchange recovery client still only logs requests.
 
 ### Quick Start (Build, Test, Package)
 
@@ -19,17 +19,47 @@ Low-latency C++20 market data collection, normalization, recovery, and distribut
 # 1. Build md_runtime (Release, C++20)
 mkdir -p build
 c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include \
-    cpp/src/md_runtime_main.cpp -o build/md_runtime
+    cpp/src/md_runtime_main.cpp $(curl-config --libs) -o build/md_runtime
 
 # 2. Verify version & exercise one-shot startup
 ./build/md_runtime --version
 ./build/md_runtime --oneshot --metrics
 
-# 3. Run the 21 C++20 regression programs and performance baseline checks
+# 3. Run the 22 C++20 regression programs, runtime profiles, and repeated performance checks
 python3 cpp/tests/run_regression_suite.py
 
 # 4. Build the reproducible release tarball (md_platform-1.0.0-contract-v1.0.tar.gz)
 python3 cpp/scripts/package_release.py --out-dir build/release
+```
+
+The runtime can archive segments to AWS S3 or a path-style S3-compatible endpoint
+through libcurl SigV4. Enable `s3_enabled = true`, configure `s3_bucket`, `s3_region`,
+and optionally `s3_endpoint_url`, then provide `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, and optionally `AWS_SESSION_TOKEN` through the environment.
+Successful uploads are confirmed with a signed HEAD request and content-length check.
+The built-in config keeps archival disabled and uses a non-production sentinel bucket.
+The runtime reads versioned `MDREC1\r\n` timestamped captures; see the
+[deployment runbook](cpp/docs/DEPLOYMENT_RUNTIME.md) for the record layout and
+legacy capture behavior. `marketdata process-s3-segment` imports an MDSEG1
+runtime object into DuckDB and Parquet, checks canonical event headers, writes
+CSV/JSONL outputs, and verifies each processed object with S3 HEAD. The event
+table is also available to the GUI. Python's CSV/Tiingo/FRED adapters remain
+separate sources. ITCH execution events aggregate into regular-session daily
+OHLCV bars using the configured exchange calendar and timezone; other message
+types remain available as canonical events but do not produce trades. The
+`recover-s3-prefix` command resumes immutable MDSEG1 objects using content
+hash checkpoints. This covers archived object replay; the C++ exchange replay
+client still has no live exchange replay endpoint.
+
+See [MDSEG1_FORMAT.md](cpp/docs/MDSEG1_FORMAT.md) for the archive wire layout.
+
+Example local run (after setting the S3 environment credentials):
+
+```bash
+uv run marketdata --db build/marketdata.duckdb \
+  --parquet-dir build/parquet process-s3-segment \
+  --bucket md-archive --key segments/v1/run-id/segment_000000000001.mdseg \
+  --export-dir build/exports
 ```
 
 If shutdown exceeds `force_exit_timeout_ms`, the process exits with code 6 and queued, unflushed data can be lost. The watchdog logs this risk immediately before exiting; it cannot report an exact record count because a blocked external sink does not expose its pending-data count.

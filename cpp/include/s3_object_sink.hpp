@@ -4,11 +4,15 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <chrono>
+#include <cstring>
+#include <limits>
 #include <unistd.h>
+#include <vector>
 
 namespace md::archive {
 
@@ -24,7 +28,11 @@ struct S3SinkConfig {
     std::array<char, 64> prefix{"segments/v1"};
     std::array<char, 32> region{"us-east-1"};
     std::array<char, 32> run_id{};
+    std::array<char, 256> endpoint_url{};
+    bool enabled{false};
     std::uint32_t max_retries{3};
+    std::uint32_t connect_timeout_ms{5'000};
+    std::uint32_t request_timeout_ms{30'000};
     std::uint64_t initial_backoff_ns{50'000'000ULL};
     std::uint64_t max_backoff_ns{2'000'000'000ULL};
 };
@@ -80,6 +88,34 @@ public:
     bool put_segment(std::uint64_t segment_id,
                      const std::byte* data,
                      std::size_t size_bytes) noexcept override {
+        constexpr std::array<std::byte, 8> magic{
+            std::byte{'M'}, std::byte{'D'}, std::byte{'S'}, std::byte{'E'},
+            std::byte{'G'}, std::byte{'1'}, std::byte{'\r'}, std::byte{'\n'}};
+        constexpr std::size_t header_size = 16;
+        if (data == nullptr || size_bytes == 0 ||
+            size_bytes % 128U != 0 ||
+            size_bytes / 128U > UINT32_MAX ||
+            size_bytes > std::numeric_limits<std::size_t>::max() - header_size) {
+            ++metrics_.permanent_failures;
+            return false;
+        }
+        std::vector<std::byte> object;
+        try {
+            object.resize(header_size + size_bytes);
+        } catch (...) {
+            ++metrics_.permanent_failures;
+            return false;
+        }
+        std::memcpy(object.data(), magic.data(), magic.size());
+        object[8] = std::byte{1};  // segment format version
+        object[9] = std::byte{std::endian::native == std::endian::little ? 1 : 2};
+        object[10] = std::byte{128};
+        object[11] = std::byte{0};
+        const auto count = static_cast<std::uint32_t>(size_bytes / 128U);
+        for (unsigned i = 0; i < 4; ++i) {
+            object[12U + i] = static_cast<std::byte>((count >> (i * 8U)) & 0xffU);
+        }
+        std::memcpy(object.data() + header_size, data, size_bytes);
         std::array<char, 192> key_buf{};
         const auto object_id = next_object_id_.fetch_add(1, std::memory_order_relaxed);
         (void)segment_id;
@@ -100,12 +136,12 @@ public:
             }
 
             ++metrics_.put_attempts;
-            const auto status =
-                transport_.put_object(config_.bucket.data(), key_buf.data(), data, size_bytes);
+            const auto status = transport_.put_object(
+                config_.bucket.data(), key_buf.data(), object.data(), object.size());
 
             if (status == PutObjectStatus::Ok) {
                 ++metrics_.put_successes;
-                metrics_.bytes_uploaded += size_bytes;
+                metrics_.bytes_uploaded += object.size();
                 return true;
             }
             if (status == PutObjectStatus::PermanentError) {

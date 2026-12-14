@@ -67,7 +67,7 @@ enum class ConfigError : std::uint8_t {
         case ConfigError::DangerousRateLimit:
             return "archive_max_bytes_per_sec must cover a full runtime segment and iops <= 10_000_000";
         case ConfigError::InvalidS3Config:
-            return "s3_bucket and s3_prefix must be non-empty and s3_max_retries <= 16";
+            return "invalid S3 bucket, prefix, endpoint, retries, or timeout configuration";
         case ConfigError::AffinityBindingFailed:
             return "failed to bind partition thread affinity";
         case ConfigError::DuplicateConfigKey:
@@ -200,8 +200,14 @@ struct PlatformConfig {
             const std::int32_t pc = partition_cpu_overrides[p];
             if (pc < -1 || pc >= 1024) return fail(ConfigError::InvalidAffinity);
         }
+        const std::string_view s3_endpoint(s3_config.endpoint_url.data());
+        const bool endpoint_valid = s3_endpoint.empty() || s3_endpoint.starts_with("http://") ||
+                                    s3_endpoint.starts_with("https://");
         if (s3_config.bucket[0] == '\0' || s3_config.prefix[0] == '\0' ||
-            s3_config.max_retries > 16) {
+            s3_config.region[0] == '\0' || s3_config.max_retries > 16 ||
+            s3_config.connect_timeout_ms == 0 || s3_config.connect_timeout_ms > 120'000 ||
+            s3_config.request_timeout_ms == 0 || s3_config.request_timeout_ms > 600'000 ||
+            !endpoint_valid) {
             return fail(ConfigError::InvalidS3Config);
         }
         return {true, ConfigError::None, config_error_to_string(ConfigError::None)};
@@ -382,8 +388,18 @@ template <std::size_t MaxInitialEntitlements, std::size_t ErrBufSize = 256>
             if (!detail::copy_cstr(cfg.s3_config.bucket, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "s3_prefix") {
             if (!detail::copy_cstr(cfg.s3_config.prefix, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
+        } else if (key == "s3_region") {
+            if (!detail::copy_cstr(cfg.s3_config.region, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "s3_max_retries") {
             if (!detail::parse_int(val, cfg.s3_config.max_retries)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
+        } else if (key == "s3_enabled") {
+            if (!detail::parse_bool(val, cfg.s3_config.enabled)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
+        } else if (key == "s3_endpoint_url") {
+            if (!detail::copy_cstr(cfg.s3_config.endpoint_url, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
+        } else if (key == "s3_connect_timeout_ms") {
+            if (!detail::parse_int(val, cfg.s3_config.connect_timeout_ms)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
+        } else if (key == "s3_request_timeout_ms") {
+            if (!detail::parse_int(val, cfg.s3_config.request_timeout_ms)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "contract_version") {
             if (!detail::copy_cstr(cfg.contract_version, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "allow_overlapping_cores") {

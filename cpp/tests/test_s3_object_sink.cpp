@@ -103,7 +103,7 @@ void test_permanent_error_no_retry() {
     RecordingBackoff backoff;
     S3ObjectSink sink(transport, backoff, S3SinkConfig{.bucket = {"md-archive"}, .prefix = {"segments/v1"}});
 
-    std::array<std::byte, 64> payload{};
+    std::array<std::byte, 128> payload{};
     assert(!sink.put_segment(7, payload.data(), payload.size()));
     assert(backoff.waits_ns.empty());
     assert(sink.metrics().put_attempts == 1);

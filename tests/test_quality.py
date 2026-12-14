@@ -9,6 +9,7 @@ import polars as pl
 
 from marketdata.quality import (
     check_calendar_gaps,
+    check_canonical_events,
     check_duplicate_keys,
     check_ohlc_consistency,
     check_positive_prices_and_volume,
@@ -49,6 +50,21 @@ def test_duplicate_keys_triggered() -> None:
     assert len(issues) == 1
     assert issues[0].rule_name == "duplicate_security_date"
     assert issues[0].offending_key == "SEC_1|2024-01-02"
+
+
+def test_invalid_canonical_event_header_is_flagged() -> None:
+    events = pl.DataFrame(
+        {
+            "event_key": ["seg#0", "seg#1"],
+            "message_type": [1, 99],
+            "asset_class": [1, 1],
+            "flags": [1, 0],
+        }
+    )
+    issues = check_canonical_events(events)
+    assert len(issues) == 1
+    assert issues[0].table_name == "marketdata_events"
+    assert issues[0].offending_key == "seg#1"
 
 
 def test_ohlc_consistency_triggered() -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,10 @@ def main() -> int:
         "-fno-omit-frame-pointer",
         f"-fsanitize={args.sanitizer}",
     ]
+    curl_config = subprocess.run(["curl-config", "--libs"], capture_output=True, text=True)
+    if curl_config.returncode != 0:
+        raise RuntimeError("libcurl development files are required (curl-config --libs failed)")
+    curl_link_flags = shlex.split(curl_config.stdout)
 
     with tempfile.TemporaryDirectory(prefix=f"md_{args.sanitizer}_") as tmp:
         out_dir = Path(tmp)
@@ -51,6 +56,16 @@ def main() -> int:
                     ]
                 )
             compile_cmd = [args.cxx, *compile_flags, f"-I{include}", str(source), "-o", str(binary)]
+            if source == runtime:
+                compile_cmd = [
+                    args.cxx,
+                    *compile_flags,
+                    f"-I{include}",
+                    str(source),
+                    *curl_link_flags,
+                    "-o",
+                    str(binary),
+                ]
             subprocess.run(compile_cmd, check=True)
             if source == runtime:
                 subprocess.run(

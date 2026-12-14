@@ -16,6 +16,8 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <time.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace md::ingest {
@@ -88,6 +90,24 @@ public:
             record_errno("socket(AF_INET, SOCK_DGRAM) failed");
             return false;
         }
+
+#if defined(SO_TIMESTAMPNS)
+        int timestamp_enabled = 1;
+        if (::setsockopt(fd_, SOL_SOCKET, SO_TIMESTAMPNS, &timestamp_enabled,
+                         sizeof(timestamp_enabled)) < 0) {
+            std::fprintf(stderr,
+                         "[WARN] UdpDatagramSource: SO_TIMESTAMPNS unavailable: %s\n",
+                         std::strerror(errno));
+        }
+#elif defined(SO_TIMESTAMP)
+        int timestamp_enabled = 1;
+        if (::setsockopt(fd_, SOL_SOCKET, SO_TIMESTAMP, &timestamp_enabled,
+                         sizeof(timestamp_enabled)) < 0) {
+            std::fprintf(stderr,
+                         "[WARN] UdpDatagramSource: SO_TIMESTAMP unavailable: %s\n",
+                         std::strerror(errno));
+        }
+#endif
 
         if (multicast_group != nullptr && multicast_group[0] != '\0') {
             int reuse = 1;
@@ -298,14 +318,42 @@ public:
         }
 #endif
 
+        std::uint64_t ingest_ts_ns = 0;
+        for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+#if defined(SO_TIMESTAMPNS)
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_TIMESTAMPNS &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(timespec))) {
+                timespec timestamp{};
+                std::memcpy(&timestamp, CMSG_DATA(cmsg), sizeof(timestamp));
+                ingest_ts_ns = static_cast<std::uint64_t>(timestamp.tv_sec) * 1'000'000'000ULL +
+                               static_cast<std::uint64_t>(timestamp.tv_nsec);
+                break;
+            }
+#endif
+#if defined(SO_TIMESTAMP)
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_TIMESTAMP &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(timeval))) {
+                timeval timestamp{};
+                std::memcpy(&timestamp, CMSG_DATA(cmsg), sizeof(timestamp));
+                ingest_ts_ns = static_cast<std::uint64_t>(timestamp.tv_sec) * 1'000'000'000ULL +
+                               static_cast<std::uint64_t>(timestamp.tv_usec) * 1'000ULL;
+                break;
+            }
+#endif
+        }
+        if (ingest_ts_ns == 0) {
+            timespec realtime{};
+            if (::clock_gettime(CLOCK_REALTIME, &realtime) == 0) {
+                ingest_ts_ns = static_cast<std::uint64_t>(realtime.tv_sec) * 1'000'000'000ULL +
+                               static_cast<std::uint64_t>(realtime.tv_nsec);
+            }
+        }
         out_pkt = DatagramPacket{
             .data = buf,
             .size = static_cast<std::size_t>(n),
             .line_flag = line_flag_,
-            .nic_ingest_ts_ns = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch())
-                    .count()),
+            .nic_ingest_ts_ns = ingest_ts_ns,
         };
         return true;
     }
@@ -448,6 +496,11 @@ public:
         has_pending_dup_ = false;
         has_deferred_pkt_ = false;
         rng_ = DeterministicRng(loss_cfg_.seed);
+    }
+
+    void clear_packets() noexcept {
+        count_ = 0;
+        reset_cursor();
     }
 
     [[nodiscard]] bool poll_datagram(std::byte* buf,

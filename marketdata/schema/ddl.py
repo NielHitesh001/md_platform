@@ -30,6 +30,67 @@ CORE_TABLE_DDL: dict[str, str] = {
             PRIMARY KEY (security_id, date)
         );
     """,
+    "prices_daily_history": """
+        CREATE TABLE IF NOT EXISTS prices_daily_history (
+            security_id VARCHAR NOT NULL,
+            date DATE NOT NULL,
+            open DOUBLE NOT NULL,
+            high DOUBLE NOT NULL,
+            low DOUBLE NOT NULL,
+            close DOUBLE NOT NULL,
+            volume DOUBLE NOT NULL,
+            adj_close DOUBLE,
+            source VARCHAR NOT NULL,
+            ingested_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (security_id, date, ingested_at)
+        );
+    """,
+    "marketdata_events": """
+        CREATE TABLE IF NOT EXISTS marketdata_events (
+            event_key VARCHAR PRIMARY KEY,
+            source_object_key VARCHAR NOT NULL,
+            event_index UBIGINT NOT NULL,
+            message_type UTINYINT NOT NULL,
+            asset_class UTINYINT NOT NULL,
+            flags UTINYINT NOT NULL,
+            byte_order UTINYINT NOT NULL,
+            instrument_id VARCHAR NOT NULL,
+            venue_seq VARCHAR NOT NULL,
+            partition_seq VARCHAR NOT NULL,
+            exchange_ts_ns VARCHAR NOT NULL,
+            ingest_ts_ns VARCHAR NOT NULL,
+            payload_hex VARCHAR NOT NULL,
+            ingested_at TIMESTAMPTZ NOT NULL
+        );
+    """,
+    "prices_daily_aggregated": """
+        CREATE TABLE IF NOT EXISTS prices_daily_aggregated (
+            security_id VARCHAR NOT NULL,
+            date DATE NOT NULL,
+            open DOUBLE NOT NULL,
+            high DOUBLE NOT NULL,
+            low DOUBLE NOT NULL,
+            close DOUBLE NOT NULL,
+            volume DOUBLE NOT NULL,
+            trade_count UBIGINT NOT NULL,
+            vwap DOUBLE NOT NULL,
+            source VARCHAR NOT NULL,
+            session_open TIMESTAMPTZ NOT NULL,
+            session_close TIMESTAMPTZ NOT NULL,
+            is_partial BOOLEAN NOT NULL,
+            PRIMARY KEY (security_id, date)
+        );
+    """,
+    "recovery_checkpoints": """
+        CREATE TABLE IF NOT EXISTS recovery_checkpoints (
+            source_object_key VARCHAR PRIMARY KEY,
+            last_event_index UBIGINT NOT NULL,
+            events_processed UBIGINT NOT NULL,
+            last_venue_seq VARCHAR NOT NULL,
+            segment_sha256 VARCHAR NOT NULL,
+            completed_at TIMESTAMPTZ NOT NULL
+        );
+    """,
     "corporate_actions": """
         CREATE TABLE IF NOT EXISTS corporate_actions (
             security_id VARCHAR NOT NULL,
@@ -82,3 +143,8 @@ CORE_TABLE_DDL: dict[str, str] = {
 }
 
 ALL_TABLES: tuple[str, ...] = tuple(CORE_TABLE_DDL.keys())
+PUBLIC_TABLES: tuple[str, ...] = tuple(
+    table_name
+    for table_name in ALL_TABLES
+    if table_name not in {"prices_daily_history", "recovery_checkpoints"}
+)

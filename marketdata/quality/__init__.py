@@ -2,6 +2,7 @@
 
 from marketdata.quality.checks import (
     check_calendar_gaps,
+    check_canonical_events,
     check_duplicate_keys,
     check_ohlc_consistency,
     check_positive_prices_and_volume,
@@ -11,6 +12,7 @@ from marketdata.quality.checks import (
 
 __all__ = [
     "check_calendar_gaps",
+    "check_canonical_events",
     "check_duplicate_keys",
     "check_ohlc_consistency",
     "check_positive_prices_and_volume",

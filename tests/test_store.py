@@ -222,6 +222,50 @@ def test_upsert_is_idempotent(tmp_path: Path) -> None:
         assert res.height == 1
 
 
+def test_price_revision_history_keeps_original_and_corrected_as_of_values(
+    tmp_path: Path,
+) -> None:
+    first_seen = datetime(2024, 1, 4, 18, 0, tzinfo=UTC)
+    correction_seen = datetime(2024, 1, 6, 18, 0, tzinfo=UTC)
+    original = pl.DataFrame(
+        {
+            "security_id": ["AAPL"],
+            "date": [date(2024, 1, 4)],
+            "open": [180.0],
+            "high": [185.0],
+            "low": [179.0],
+            "close": [182.0],
+            "volume": [1_000_000.0],
+            "adj_close": [182.0],
+            "source": ["csv"],
+            "ingested_at": [first_seen],
+        }
+    )
+    identical_reingest = original.with_columns(
+        pl.lit(correction_seen).alias("ingested_at")
+    )
+    corrected = identical_reingest.with_columns(pl.lit(183.5).alias("close"))
+    before_correction = datetime(2024, 1, 5, 12, 0, tzinfo=UTC)
+    after_correction = datetime(2024, 1, 7, 12, 0, tzinfo=UTC)
+
+    with MarketDataStore(tmp_path / "price-revisions.duckdb") as store:
+        store.init_schema()
+        store.upsert_df("prices_daily", original, ["security_id", "date"])
+        store.upsert_df("prices_daily", identical_reingest, ["security_id", "date"])
+        assert store.as_of(
+            "prices_daily", before_correction, security_id="AAPL"
+        )["close"].to_list() == [182.0]
+
+        store.upsert_df("prices_daily", corrected, ["security_id", "date"])
+        assert store.as_of(
+            "prices_daily", before_correction, security_id="AAPL"
+        )["close"].to_list() == [182.0]
+        assert store.as_of(
+            "prices_daily", after_correction, security_id="AAPL"
+        )["close"].to_list() == [183.5]
+        assert store.query_pl("SELECT count(*) AS n FROM prices_daily_history")["n"].item() == 2
+
+
 def test_upsert_logs_dropped_duplicate_keys(tmp_path: Path) -> None:
     with MarketDataStore(tmp_path / "duplicates.duckdb") as store:
         store.init_schema()

@@ -15,26 +15,30 @@ import polars as pl
 from marketdata.adapters import CSV_TABLE_SPECS, CsvAdapter
 from marketdata.config import MarketDataConfig
 from marketdata.ingest import ingest_result
-from marketdata.schema import ALL_TABLES
+from marketdata.schema import PUBLIC_TABLES
 from marketdata.store import MarketDataStore
 
 TABLE_FILTER_FIELDS: dict[str, tuple[str, ...]] = {
     "securities": ("security_id", "ticker", "exchange"),
     "prices_daily": ("security_id",),
+    "prices_daily_aggregated": ("security_id", "date"),
     "corporate_actions": ("security_id", "action_type"),
     "index_membership": ("index_id", "security_id"),
     "fundamentals": ("security_id", "metric"),
     "macro_series": ("series_id",),
+    "marketdata_events": ("source_object_key", "instrument_id", "venue_seq"),
     "quality_log": ("table_name", "rule_name"),
 }
 
 TABLE_ORDER: dict[str, str] = {
     "securities": "ticker",
     "prices_daily": '"date" DESC, security_id',
+    "prices_daily_aggregated": '"date" DESC, security_id',
     "corporate_actions": "ex_date DESC, security_id",
     "index_membership": "start_date DESC, index_id, security_id",
     "fundamentals": "filed_at DESC, security_id, metric",
     "macro_series": "observation_date DESC, series_id",
+    "marketdata_events": "ingested_at DESC, source_object_key, event_index",
     "quality_log": "logged_at DESC, table_name, rule_name",
 }
 
@@ -109,7 +113,9 @@ class MarketDataApp:
         db_row.pack(fill="x")
         ttk.Label(db_row, text="Database").pack(side="left", padx=(0, 8))
         ttk.Entry(db_row, textvariable=self.db_path).pack(side="left", fill="x", expand=True)
-        ttk.Button(db_row, text="Choose…", command=self._choose_database).pack(side="left", padx=(8, 0))
+        ttk.Button(db_row, text="Choose…", command=self._choose_database).pack(
+            side="left", padx=(8, 0)
+        )
 
         input_box = ttk.LabelFrame(shell, text="Input", padding=12)
         input_box.pack(fill="x", pady=(0, 12))
@@ -117,7 +123,9 @@ class MarketDataApp:
         file_row.pack(fill="x")
         ttk.Label(file_row, text="CSV file").pack(side="left", padx=(0, 8))
         ttk.Entry(file_row, textvariable=self.csv_path).pack(side="left", fill="x", expand=True)
-        ttk.Button(file_row, text="Browse…", command=self._choose_csv).pack(side="left", padx=(8, 0))
+        ttk.Button(file_row, text="Browse…", command=self._choose_csv).pack(
+            side="left", padx=(8, 0)
+        )
 
         import_row = ttk.Frame(input_box)
         import_row.pack(fill="x", pady=(10, 0))
@@ -150,7 +158,7 @@ class MarketDataApp:
         table_combo = ttk.Combobox(
             controls,
             textvariable=self.output_table,
-            values=ALL_TABLES,
+            values=PUBLIC_TABLES,
             state="readonly",
             width=20,
         )
@@ -165,19 +173,23 @@ class MarketDataApp:
             width=17,
         )
         self.filter_combo.pack(side="left")
-        ttk.Entry(controls, textvariable=self.filter_value, width=18).pack(side="left", padx=(6, 12))
+        ttk.Entry(controls, textvariable=self.filter_value, width=18).pack(
+            side="left", padx=(6, 12)
+        )
         ttk.Label(controls, text="Rows").pack(side="left")
         ttk.Spinbox(controls, from_=1, to=5000, textvariable=self.row_limit, width=7).pack(
             side="left", padx=(6, 12)
         )
-        ttk.Button(controls, text="Load results", style="Action.TButton", command=self._load_results).pack(
-            side="left"
-        )
+        ttk.Button(
+            controls, text="Load results", style="Action.TButton", command=self._load_results
+        ).pack(side="left")
 
         actions = ttk.Frame(output_box)
         actions.pack(fill="x", pady=(0, 8))
         ttk.Button(actions, text="Copy JSONL", command=self._copy_jsonl).pack(side="left")
-        ttk.Button(actions, text="Save JSONL…", command=self._save_jsonl).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="Save JSONL…", command=self._save_jsonl).pack(
+            side="left", padx=(8, 0)
+        )
         ttk.Button(actions, text="Save CSV…", command=self._save_csv).pack(side="left", padx=(8, 0))
         self.result_count = ttk.Label(actions, text="No results loaded", style="Subtitle.TLabel")
         self.result_count.pack(side="right")
@@ -263,7 +275,7 @@ class MarketDataApp:
 
     def _load_results(self) -> None:
         table = self.output_table.get()
-        if table not in ALL_TABLES:
+        if table not in PUBLIC_TABLES:
             messagebox.showerror("Choose a table", "Select a supported output table.")
             return
         database = self.db_path.get().strip()

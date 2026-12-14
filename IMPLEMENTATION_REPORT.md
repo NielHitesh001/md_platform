@@ -1,16 +1,109 @@
-# Milestone A Implementation Report (Historical)
+# Market Data Collection Engine — Current Handoff
 
-**Historical status only; this is not current release qualification.** The implementation inventory below describes repository contents, and the historical results are not re-certified by this report.
+## Phase 2 Update (2026-12-14)
 
-This report summarizes what the repository contains. It does not certify production readiness. Historical run logs are retained under `validation/`; they are evidence of those recorded runs, not a substitute for repeating them on a release artifact.
+Phase 2 extends the local lifecycle with deterministic ITCH execution
+aggregation into exchange-session daily OHLCV bars, MDSEG1 little- and
+big-endian envelope decoding, aggregate data-quality checks, and an S3 prefix
+recovery command backed by immutable-object SHA-256 checkpoints. The recovery
+path can restart after event persistence and finish aggregation, validation,
+Parquet/CSV/JSONL exports, and verified processed-object uploads without
+reimporting the same segment. The Moto-backed test exercises this interruption
+and resume path end to end. Kernel receive timestamps now use realtime
+nanoseconds, which lets the aggregator derive a local market date for ITCH
+nanoseconds-since-midnight timestamps. Format and timestamp contracts are in
+[cpp/docs/MDSEG1_FORMAT.md](cpp/docs/MDSEG1_FORMAT.md).
+
+Aggregation currently consumes ITCH equity execution actions only, uses the
+configured venue calendar/timezone and regular session, sorts out-of-order
+records, deduplicates venue sequences, reports sequence gaps/out-of-session
+records, and marks open sessions partial. It cannot infer trades from order
+book changes or establish that a no-trade interval is a feed gap. Exchange
+sequence recovery remains unavailable because no replay endpoint is connected;
+S3 prefix recovery only reprocesses archived segments. Big-endian decoding is
+covered by synthetic fixtures, not a captured producer object.
+
+The AWS S3 integration test is opt-in via `MARKETDATA_AWS_TEST_BUCKET` and was
+not run without an explicitly configured test bucket and credentials. Live
+Tiingo/FRED tests likewise require their API keys. No production AWS object or
+configuration was changed. The local history remains 10 ahead / 8 behind
+`origin/main`; see [the Phase 2 Git reconciliation report](docs/audit/PHASE2_GIT_RECONCILIATION.md).
+
+
+## Phase 1 Verification (Historical, 2026-12-14)
+
+Phase 1 added a libcurl SigV4 S3 transport with signed HEAD size verification,
+local Moto integration coverage, price revision history,
+repeated benchmark sampling, and versioned timestamped exchange-neutral capture
+replay. Legacy length-prefixed MoldUDP64 captures remain readable. Replay is
+incremental, validates truncation and timestamp order, supports speed pacing,
+and can be paused/resumed with SIGUSR1. S3 is disabled in the bundled config.
+
+Final local validation: `uv run pytest -q` (49 passed, 2 credential-gated live
+provider tests skipped), Ruff, lockfile and diff checks, strict runtime build,
+all 22 C++ regression programs, both UDP runtime profiles, and valid/corrupt
+replay integration passed. The complete AddressSanitizer suite passed,
+including runtime profiles and replay tests. Release packaging produced a
+43-file archive. The three-run benchmark gate passed; sampled medians varied by
+workload, so results remain host-specific regression signals rather than a
+performance claim.
+
+The local S3 test verified a signed PUT, signed HEAD size check, GET contents,
+connection failure classification, and one C++ runtime segment uploaded into
+Moto. It did not exercise AWS or another remote provider. Only static AWS
+environment credentials (plus optional session token) are supported; profile,
+web identity, and instance-role credential discovery are not implemented.
+
+Docker is installed but its daemon is unavailable; the local S3 server was
+Moto. AWS credentials and Tiingo/FRED API keys were absent, so remote S3 and
+actual provider requests could not be validated. Linux hosted CI and production
+qualification remain unverified. The C++ suite ran on macOS arm64 with the host
+Python 3.15.2; this does not establish the configured Python 3.12 environment
+or Linux behavior.
+
+## Phase 2 Verification (2026-12-14)
+
+- Python: `uv run pytest -q -rs` — 54 passed, 3 skipped. Skips were the
+  credential-gated Tiingo and FRED live requests and AWS S3 integration because
+  `MARKETDATA_AWS_TEST_BUCKET` was unset.
+- C++: `python3 cpp/tests/run_regression_suite.py` — all 22 regression programs
+  passed, runtime endpoint and replay checks passed, and benchmark regression
+  gates passed on this host.
+- Static checks: Ruff, `uv lock --check`, and `git diff --check` passed.
+- Moto end-to-end recovery: C++ UDP ingestion archived two events, Python
+  persisted and replayed the segment after a simulated mid-pipeline interruption,
+  created one expected OHLCV bar, verified exports and uploaded artifacts, and
+  recognized the checkpoint on a second prefix scan.
+
+These results establish local prototype behavior. They do not establish AWS
+compatibility, live provider health, Linux behavior, or production readiness.
+
+The local lifecycle executes end to end through verified MDSEG1 S3 upload,
+Python import, DuckDB/Parquet, quality checks, exports, and verified artifact
+upload. Phase 2 extends that flow with daily-bar aggregation and S3 segment
+recovery with digest checkpoints. The GUI can inspect and export imported events
+and aggregate bars. The C++ exchange recovery client still only logs requests,
+so no exchange replay API or snapshot recovery service is connected. Live Tiingo/FRED code is
+implemented with authenticated HTTP, normalization, timeout/retry/rate-limit
+handling, but actual provider requests were not validated without API keys.
+
+The checkout remains `main` ahead 10 and behind 8 of `origin/main`. Both sets of
+commits remain in the repository. Several remote-only fixes touch files also
+modified in the working tree, including the runtime, ITCH adapter, archive
+metrics, and FRED adapter. No merge, pull, reset, or history rewrite was done;
+resolve those overlaps in a clean, reviewed integration step before pushing.
+
+**This is not release qualification.** Historical results below are evidence of earlier runs, not a substitute for testing a release artifact.
+
+This report records implementation state and verification boundaries. It does not certify production readiness. Historical run logs are retained under `validation/`; they are evidence of those recorded runs, not a substitute for repeating them on a release artifact.
 
 ## Implemented components
 
 - C++20 feed parsing, sequence-gap tracking, fixed-capacity rings, runtime configuration, health/metrics endpoints, and signal-driven drain code are present in `cpp/`.
-- The regression runner currently discovers 18 C++ test programs and also compiles `md_runtime_main.cpp`.
+- The regression runner discovers 22 C++ test programs, exercises UDP and replay runtime profiles, and compiles `md_runtime_main.cpp`.
 - Python adapters, DuckDB/Parquet storage, point-in-time queries, and quality checks are present in `marketdata/`.
-- The runtime uses `UnavailableS3Transport`, which rejects archival uploads. A production S3 transport has not been implemented.
-- The runtime's replay client logs replay requests; it does not connect to an exchange replay service. Closed-loop recovery is exercised only through the simulated test harness.
+- The runtime has a real S3-compatible SigV4 transport, but has only been tested against local Moto. AWS/remote credentials, AWS IAM policy, and real object-store behavior remain unverified.
+- File replay is implemented. The runtime's recovery client logs replay requests and does not connect to an exchange service.
 
 ## Historical evidence
 
@@ -21,4 +114,4 @@ This report summarizes what the repository contains. It does not certify product
 
 ## Remaining production work
 
-A maintainer must select and implement the real archival transport and replay protocol, provide credentials/configuration, and validate them against service endpoints. The C++ runtime and its external persistence/recovery integration should not be described as production-ready until those paths are implemented and exercised.
+Remaining work includes validating S3 against AWS or a real compatible service, running Tiingo/FRED requests with valid credentials, and integrating an actual exchange replay/recovery service. Resolve overlapping local and remote Git history before pushing. These limits mean the prototype lifecycle is integrated locally but is not production-qualified.

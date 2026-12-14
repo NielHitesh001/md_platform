@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -34,14 +35,23 @@ public:
         }
         ++persisted_segments;
         persisted_bytes += size_bytes;
-        if (data != nullptr && size_bytes >= sizeof(CanonicalEnvelope)) {
-            const auto* envs = reinterpret_cast<const CanonicalEnvelope*>(data);
-            const std::size_t count = size_bytes / sizeof(CanonicalEnvelope);
+        if (data != nullptr && size_bytes >= 16 + sizeof(CanonicalEnvelope) &&
+            std::memcmp(data, "MDSEG1\r\n", 8) == 0) {
+            const auto count = static_cast<std::size_t>(
+                std::to_integer<std::uint8_t>(data[12]) |
+                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(data[13])) << 8) |
+                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(data[14])) << 16) |
+                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(data[15])) << 24));
+            if (16 + count * sizeof(CanonicalEnvelope) != size_bytes) return PutObjectStatus::PermanentError;
             for (std::size_t i = 0; i < count; ++i) {
-                if (envs[i].header.venue_seq > max_persisted_venue_seq) {
-                    max_persisted_venue_seq = envs[i].header.venue_seq;
+                CanonicalEnvelope env{};
+                std::memcpy(&env, data + 16 + i * sizeof(CanonicalEnvelope), sizeof(env));
+                if (env.header.venue_seq > max_persisted_venue_seq) {
+                    max_persisted_venue_seq = env.header.venue_seq;
                 }
             }
+        } else {
+            return PutObjectStatus::PermanentError;
         }
         return PutObjectStatus::Ok;
     }

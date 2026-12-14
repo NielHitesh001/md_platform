@@ -15,11 +15,11 @@ jobs:
       - name: Install pinned tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes g++-13=13.3.0-6ubuntu2~24.04.1
+          sudo apt-get install --yes g++-13=13.3.0-6ubuntu2~24.04.1 libcurl4-openssl-dev
       - name: Build runtime with warnings as errors
         run: |
           mkdir -p build
-          g++-13 -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp -o build/md_runtime
+          g++-13 -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp $(curl-config --libs) -o build/md_runtime
       - name: Run C++ regression suite
         env:
           CXX: g++-13
@@ -55,7 +55,7 @@ jobs:
       - name: Build runtime with strict warnings
         run: |
           mkdir -p build
-          c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp -o build/md_runtime
+          c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp $(curl-config --libs) -o build/md_runtime
       - name: Run C++ regression suite
         run: python3 cpp/tests/run_regression_suite.py
 

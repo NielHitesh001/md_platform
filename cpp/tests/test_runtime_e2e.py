@@ -7,8 +7,10 @@ import argparse
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -66,7 +68,8 @@ def wait_metrics(url: str, packet_count: int, timeout: float = 20.0) -> str:
     latest = ""
     while time.monotonic() < deadline:
         status, latest = read_url(url)
-        if status == 200 and metric(latest, "md_platform_ingest_packets_received_total") == packet_count:
+        received = metric(latest, "md_platform_ingest_packets_received_total")
+        if status == 200 and received == packet_count:
             return latest
         time.sleep(0.025)
     raise AssertionError(
@@ -87,10 +90,109 @@ def wait_archive_events(url: str, packet_count: int, timeout: float = 20.0) -> s
             return latest
         time.sleep(0.025)
     failures = metric(latest, "md_platform_archive_push_failures_total")
+    consumed = metric(latest, "md_platform_archive_events_consumed_total")
     raise AssertionError(
-        f"archive drain incomplete: consumed={metric(latest, 'md_platform_archive_events_consumed_total')}, "
-        f"push_failures={failures}, archive_fill={metric(latest, 'md_platform_max_archive_ring_fill_ratio')}, "
+        f"archive drain incomplete: consumed={consumed}, "
+        f"push_failures={failures}, "
+        f"archive_fill={metric(latest, 'md_platform_max_archive_ring_fill_ratio')}, "
         f"metrics={latest}"
+    )
+
+
+def run_replay_profiles(binary: Path) -> None:
+    def packet_for(seq: int) -> bytes:
+        itch = bytearray(38)
+        itch[0:2] = (36).to_bytes(2, "big")
+        itch[2] = ord("A")
+        itch[3:5] = (77).to_bytes(2, "big")
+        itch[7:13] = seq.to_bytes(6, "big")
+        itch[13:21] = (12345).to_bytes(8, "big")
+        itch[21] = ord("B")
+        itch[22:26] = (100).to_bytes(4, "big")
+        itch[34:38] = (1_500_000).to_bytes(4, "big")
+        return b"NASDAQTEST" + seq.to_bytes(8, "big") + (1).to_bytes(2, "big") + itch
+
+    packet = packet_for(FIRST_SEQ)
+    with tempfile.TemporaryDirectory(prefix="md_replay_") as temp_dir:
+        capture = Path(temp_dir) / "valid.mdrec"
+        capture.write_bytes(
+            b"MDREC1\r\n" + struct.pack(">QI", 1_000_000_000, len(packet)) + packet
+        )
+        command = [
+            str(binary), "--metrics-port", "0", "--replay-file", str(capture),
+            "--replay-speed", "1000000", "--test-archive-sink", "--oneshot",
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "format=MDREC1 packets=1 envelopes=1" in result.stdout
+        assert "parse_errors=0" in result.stdout
+        assert "archival_flushed=true" in result.stdout
+
+        corrupt = Path(temp_dir) / "truncated.mdrec"
+        corrupt.write_bytes(b"MDREC1\r\n" + struct.pack(">Q", 1_000_000_000) + b"\x00\x00")
+        rejected = subprocess.run(
+            [str(binary), "--metrics-port", "0", "--replay-file", str(corrupt), "--oneshot"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert rejected.returncode == 2, rejected.stdout + rejected.stderr
+        assert "Malformed or invalid replay capture" in rejected.stderr
+
+        unordered = Path(temp_dir) / "unordered.mdrec"
+        unordered.write_bytes(
+            b"MDREC1\r\n"
+            + struct.pack(">QI", 2_000_000_000, len(packet))
+            + packet
+            + struct.pack(">QI", 1_000_000_000, len(packet))
+            + packet
+        )
+        time_order = subprocess.run(
+            [str(binary), "--metrics-port", "0", "--replay-file", str(unordered), "--oneshot"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert time_order.returncode == 2
+        assert "timestamps are not monotonic" in time_order.stderr
+
+        paused_capture = Path(temp_dir) / "pause-resume.mdrec"
+        second_packet = packet_for(FIRST_SEQ + 1)
+        paused_capture.write_bytes(
+            b"MDREC1\r\n"
+            + struct.pack(">QI", 1_000_000_000, len(packet))
+            + packet
+            + struct.pack(">QI", 2_000_000_000, len(second_packet))
+            + second_packet
+        )
+        paused = subprocess.Popen(
+            [
+                str(binary), "--metrics-port", "0", "--replay-file", str(paused_capture),
+                "--test-archive-sink",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            time.sleep(0.2)
+            paused.send_signal(signal.SIGUSR1)
+            time.sleep(1.1)
+            assert paused.poll() is None, "replay exited instead of remaining paused"
+            paused.send_signal(signal.SIGUSR1)
+            time.sleep(0.2)
+            paused.send_signal(signal.SIGTERM)
+            output, _ = paused.communicate(timeout=10)
+            assert paused.returncode == 0, output
+            assert "format=MDREC1 packets=2 envelopes=2" in output
+            assert "archival_flushed=true" in output
+        finally:
+            if paused.poll() is None:
+                paused.kill()
+                paused.communicate()
+    print(
+        "[PASS runtime-replay] timestamped archive, pause/resume, "
+        "timestamp validation, and corrupt-record rejection"
     )
 
 
@@ -223,6 +325,7 @@ def main() -> int:
     for paced in profiles:
         run_profile(args.binary.resolve(), root, paced, args.sanitizer,
                     not args.no_test_archive_sink)
+    run_replay_profiles(args.binary.resolve())
     return 0
 
 
