@@ -140,6 +140,16 @@ public:
                                  std::size_t len,
                                  std::uint64_t nic_ingest_ts_ns,
                                  EmitFn&& emit) noexcept {
+        return process_datagram(
+            data, len, nic_ingest_ts_ns, emit, [](std::uint64_t) noexcept {});
+    }
+
+    template <typename EmitFn, typename OnSkippedSeqFn>
+    std::size_t process_datagram(const std::byte* data,
+                                 std::size_t len,
+                                 std::uint64_t nic_ingest_ts_ns,
+                                 EmitFn&& emit,
+                                 OnSkippedSeqFn&& on_skipped_seq) noexcept {
         std::size_t offset = 0;
         std::size_t emitted = 0;
         while (offset < len) {
@@ -150,6 +160,9 @@ public:
                 ++emitted;
             } else if (res.status == DecodeStatus::UnsupportedMessage) {
                 ++metrics_.unsupported_messages;
+                if (res.envelope.header.venue_seq != 0) {
+                    on_skipped_seq(res.envelope.header.venue_seq);
+                }
             } else if (res.status == DecodeStatus::NeedMoreData) {
                 break;
             } else {

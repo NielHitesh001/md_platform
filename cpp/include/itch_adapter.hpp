@@ -9,7 +9,7 @@
 namespace md::adapters {
 
 // Nasdaq ITCH 5.0-style binary adapter (2-byte BE length-prefixed messages, MoldUDP64 framing).
-// Maps ITCH Add ('A'), Execute ('E'), Cancel ('X'), and Replace ('U') into CanonicalEnvelope
+// Maps ITCH Add ('A'), Execute ('E'), Cancel ('X'), Delete ('D'), and Replace ('U') into CanonicalEnvelope
 // with zero dynamic allocation and fixed-point 1e-9 price scaling.
 template <std::size_t MaxActiveOrders = 4096>
 class Itch50Adapter final : public IVenueProtocolAdapter {
@@ -53,7 +53,7 @@ public:
             const std::uint32_t shares = read_be32(body + 20);
             const std::int64_t price_ns = static_cast<std::int64_t>(read_be32(body + 32)) * 100'000LL;
 
-            track_order(order_ref, price_ns, side);
+            track_order(order_ref, price_ns, side, shares);
             return DecodeResult{
                 .status = DecodeStatus::Ok,
                 .bytes_consumed = frame_bytes,
@@ -71,7 +71,9 @@ public:
 
             std::int64_t price_ns = 0;
             std::uint8_t side = 0;
-            lookup_order(order_ref, price_ns, side);
+            std::uint32_t tracked_shares = 0;
+            lookup_order(order_ref, price_ns, side, tracked_shares);
+            reduce_order_shares(order_ref, exec_shares);
             return DecodeResult{
                 .status = DecodeStatus::Ok,
                 .bytes_consumed = frame_bytes,
@@ -89,12 +91,39 @@ public:
 
             std::int64_t price_ns = 0;
             std::uint8_t side = 0;
-            lookup_order(order_ref, price_ns, side);
+            std::uint32_t tracked_shares = 0;
+            lookup_order(order_ref, price_ns, side, tracked_shares);
+            reduce_order_shares(order_ref, cancel_shares);
             return DecodeResult{
                 .status = DecodeStatus::Ok,
                 .bytes_consumed = frame_bytes,
                 .envelope = make_equity_env(locate, seq, exch_ts, nic_ingest_ts_ns,
                                             order_ref, price_ns, cancel_shares, side, /*action=*/2),
+            };
+        }
+
+        if (msg_type == 'D') {
+            if (msg_len < 19) return DecodeResult{.status = DecodeStatus::MalformedPacket};
+            const std::uint16_t locate = read_be16(body + 1);
+            const std::uint64_t exch_ts = read_be48(body + 5);
+            const std::uint64_t order_ref = read_be64(body + 11);
+
+            std::int64_t price_ns = 0;
+            std::uint8_t side = 0;
+            std::uint32_t shares = 0;
+            if (!lookup_order(order_ref, price_ns, side, shares) || shares == 0) {
+                DecodeResult skipped{};
+                skipped.status = DecodeStatus::UnsupportedMessage;
+                skipped.bytes_consumed = frame_bytes;
+                skipped.envelope.header.venue_seq = seq;
+                return skipped;
+            }
+            reduce_order_shares(order_ref, shares);
+            return DecodeResult{
+                .status = DecodeStatus::Ok,
+                .bytes_consumed = frame_bytes,
+                .envelope = make_equity_env(locate, seq, exch_ts, nic_ingest_ts_ns,
+                                            order_ref, price_ns, shares, side, /*action=*/2),
             };
         }
 
@@ -109,8 +138,9 @@ public:
 
             std::int64_t unused_px = 0;
             std::uint8_t side = 0;
-            lookup_order(orig_ref, unused_px, side);
-            track_order(new_ref, price_ns, side);
+            std::uint32_t unused_shares = 0;
+            lookup_order(orig_ref, unused_px, side, unused_shares);
+            track_order(new_ref, price_ns, side, shares);
             return DecodeResult{
                 .status = DecodeStatus::Ok,
                 .bytes_consumed = frame_bytes,
@@ -119,27 +149,33 @@ public:
             };
         }
 
-        return DecodeResult{
-            .status = DecodeStatus::UnsupportedMessage,
-            .bytes_consumed = frame_bytes,
-        };
+        DecodeResult unsupported{};
+        unsupported.status = DecodeStatus::UnsupportedMessage;
+        unsupported.bytes_consumed = frame_bytes;
+        unsupported.envelope.header.venue_seq = seq;
+        return unsupported;
     }
 
 private:
     struct OrderSlot {
         std::uint64_t order_ref{0};
         std::int64_t price_ns{0};
+        std::uint32_t shares{0};
         std::uint8_t side{0};
         bool occupied{false};
     };
 
-    void track_order(std::uint64_t order_ref, std::int64_t price_ns, std::uint8_t side) noexcept {
+    void track_order(std::uint64_t order_ref,
+                     std::int64_t price_ns,
+                     std::uint8_t side,
+                     std::uint32_t shares) noexcept {
         const auto idx = order_ref % MaxActiveOrders;
         for (std::size_t i = 0; i < MaxActiveOrders; ++i) {
             auto& s = orders_[(idx + i) % MaxActiveOrders];
             if (!s.occupied || s.order_ref == order_ref) {
                 s.order_ref = order_ref;
                 s.price_ns = price_ns;
+                s.shares = shares;
                 s.side = side;
                 s.occupied = true;
                 return;
@@ -147,14 +183,31 @@ private:
         }
     }
 
-    void lookup_order(std::uint64_t order_ref, std::int64_t& out_px, std::uint8_t& out_side) const noexcept {
+    bool lookup_order(std::uint64_t order_ref,
+                      std::int64_t& out_px,
+                      std::uint8_t& out_side,
+                      std::uint32_t& out_shares) const noexcept {
         const auto idx = order_ref % MaxActiveOrders;
         for (std::size_t i = 0; i < MaxActiveOrders; ++i) {
             const auto& s = orders_[(idx + i) % MaxActiveOrders];
-            if (!s.occupied) return;
+            if (!s.occupied) return false;
             if (s.order_ref == order_ref) {
                 out_px = s.price_ns;
                 out_side = s.side;
+                out_shares = s.shares;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void reduce_order_shares(std::uint64_t order_ref, std::uint32_t delta) noexcept {
+        const auto idx = order_ref % MaxActiveOrders;
+        for (std::size_t i = 0; i < MaxActiveOrders; ++i) {
+            auto& s = orders_[(idx + i) % MaxActiveOrders];
+            if (!s.occupied) return;
+            if (s.order_ref == order_ref) {
+                s.shares = (delta >= s.shares) ? 0U : (s.shares - delta);
                 return;
             }
         }

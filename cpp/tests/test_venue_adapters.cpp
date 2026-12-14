@@ -91,6 +91,18 @@ std::vector<std::byte> encode_itch_exec(std::uint16_t locate,
     return msg;
 }
 
+std::vector<std::byte> encode_itch_delete(std::uint16_t locate,
+                                         std::uint64_t ts,
+                                         std::uint64_t order_ref) {
+    std::vector<std::byte> msg(2 + 19, std::byte{0});
+    write_be16(msg, 0, 19);
+    msg[2] = std::byte{'D'};
+    write_be16(msg, 3, locate);
+    write_be48(msg, 7, ts);
+    write_be64(msg, 13, order_ref);
+    return msg;
+}
+
 std::vector<std::byte> encode_itch_unknown(std::uint16_t len) {
     std::vector<std::byte> msg(2 + len, std::byte{0});
     write_be16(msg, 0, len);
@@ -133,7 +145,11 @@ public:
 
 class MockReplay final : public IReplayClient {
 public:
-    bool request_replay(const ReplayRequest&) noexcept override { return true; }
+    bool request_replay(const ReplayRequest&) noexcept override {
+        ++requests;
+        return true;
+    }
+    std::uint64_t requests{0};
 };
 
 void test_itch_adapter_and_platform_integration() {
@@ -203,11 +219,81 @@ void test_mdp3_adapter() {
     assert(payload.delta_bps == 5200);
 }
 
+void test_itch_unsupported_message_no_false_gap() {
+    // 1. Unsupported message ('Z') between two Adds must not trigger a false gap.
+    {
+        Itch50Adapter<1024> itch(/*venue_id=*/1, /*initial_seq=*/1);
+        FeedSessionDriver driver(itch);
+        MockSink sink;
+        MockReplay replay;
+        MarketDataPlatform<2, 64, 64, 4, 1> platform(sink, replay, /*venue_id=*/1, /*hot_threshold=*/100);
+
+        auto m1 = encode_itch_add(42, 1'000'000, 1001, 'B', 100, 1'500'000);
+        auto m2 = encode_itch_unknown(10);
+        auto m3 = encode_itch_add(42, 1'001'000, 1002, 'B', 200, 1'501'000);
+
+        std::vector<std::byte> datagram;
+        datagram.insert(datagram.end(), m1.begin(), m1.end());
+        datagram.insert(datagram.end(), m2.begin(), m2.end());
+        datagram.insert(datagram.end(), m3.begin(), m3.end());
+
+        (void)driver.process_datagram(
+            datagram.data(), datagram.size(), 1'002'000,
+            [&](const CanonicalEnvelope& env) {
+                platform.on_feed_packet(env, kFlagLineA, 1'003'000);
+            },
+            [&](std::uint64_t skipped_seq) {
+                platform.on_skipped_sequence(skipped_seq, kFlagLineA);
+            });
+
+        assert(platform.arbitrator().gaps_detected() == 0);
+        assert(replay.requests == 0);
+    }
+
+    // 2. ITCH Delete ('D') between two Adds: zero gaps, zero replay requests, and book updated.
+    {
+        Itch50Adapter<1024> itch(/*venue_id=*/1, /*initial_seq=*/1);
+        FeedSessionDriver driver(itch);
+        MockSink sink;
+        MockReplay replay;
+        MarketDataPlatform<2, 64, 64, 4, 1> platform(sink, replay, /*venue_id=*/1, /*hot_threshold=*/100);
+
+        auto m1 = encode_itch_add(42, 1'000'000, 2001, 'B', 100, 1'500'000);
+        auto m2 = encode_itch_delete(42, 1'000'500, 2001);
+        auto m3 = encode_itch_add(42, 1'001'000, 2002, 'B', 50, 1'510'000);
+
+        std::vector<std::byte> datagram;
+        datagram.insert(datagram.end(), m1.begin(), m1.end());
+        datagram.insert(datagram.end(), m2.begin(), m2.end());
+        datagram.insert(datagram.end(), m3.begin(), m3.end());
+
+        (void)driver.process_datagram(
+            datagram.data(), datagram.size(), 1'002'000,
+            [&](const CanonicalEnvelope& env) {
+                platform.on_feed_packet(env, kFlagLineA, 1'003'000);
+            },
+            [&](std::uint64_t skipped_seq) {
+                platform.on_skipped_sequence(skipped_seq, kFlagLineA);
+            });
+
+        assert(platform.arbitrator().gaps_detected() == 0);
+        assert(replay.requests == 0);
+
+        CanonicalEnvelope snap_env{};
+        OrderBookL2<5> snap_book{};
+        assert(platform.read_book_snapshot(42, 3, snap_env, snap_book));
+        assert(snap_book.bid_levels == 1);
+        assert(snap_book.bids[0].price_ns == 151'000'000'000LL);
+        assert(snap_book.bids[0].size == 50);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_itch_adapter_and_platform_integration();
     test_mdp3_adapter();
+    test_itch_unsupported_message_no_false_gap();
     std::cout << "All C++20 venue protocol adapter checks passed!\n";
     return 0;
 }

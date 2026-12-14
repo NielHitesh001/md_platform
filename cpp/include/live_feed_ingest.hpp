@@ -652,6 +652,9 @@ public:
                 pkt.nic_ingest_ts_ns,
                 [&](const md::hotpath::CanonicalEnvelope& env) noexcept {
                     platform_.on_feed_packet(env, pkt.line_flag, now_ns);
+                },
+                [&](std::uint64_t skipped_seq) noexcept {
+                    platform_.on_skipped_sequence(skipped_seq, pkt.line_flag);
                 });
             stats_.envelopes_forwarded += n;
             total_envelopes += n;
@@ -722,6 +725,9 @@ public:
                 pkt.nic_ingest_ts_ns,
                 [&](const md::hotpath::CanonicalEnvelope& env) noexcept {
                     platform_.on_feed_packet(env, pkt.line_flag, now_ns);
+                },
+                [&](std::uint64_t skipped_seq) noexcept {
+                    platform_.on_skipped_sequence(skipped_seq, pkt.line_flag);
                 });
             if (driver_.metrics().malformed_packets > prev_malformed) {
                 stats_.parse_errors += (driver_.metrics().malformed_packets - prev_malformed);

@@ -181,6 +181,28 @@ public:
         process_on_partition(pid, env, now_ns);
     }
 
+    // Advances A/B arbitration sequence for unsupported/skipped protocol messages
+    // without emitting a market-data envelope or triggering false sequence gaps.
+    void on_skipped_sequence(std::uint64_t venue_seq, std::uint8_t line_flag) noexcept {
+        const auto life = control_.lifecycle();
+        if (life == md::control::PlatformLifecycleState::Draining ||
+            life == md::control::PlatformLifecycleState::Stopped) [[unlikely]] {
+            return;
+        }
+        (void)poll_recovery_updates();
+        const std::uint64_t prev_expected = arbitrator_.next_expected_seq();
+        const auto arb_res = arbitrator_.on_packet(venue_seq, line_flag);
+        if (arb_res == md::hotpath::ArbResult::GapDetected) [[unlikely]] {
+            alerts_.on_sequence_gap();
+            (void)replay_client_.request_replay(md::recovery::ReplayRequest{
+                .venue_id = venue_id_,
+                .instrument_id = 0,
+                .from_seq = prev_expected,
+                .to_seq = venue_seq - 1,
+            });
+        }
+    }
+
     // Replay workers enqueue updates here; only the feed owner applies them to partitions.
     void on_recovery_reconciled(md::hotpath::CanonicalEnvelope recovered_snapshot,
                                 std::uint64_t now_ns) noexcept {
@@ -209,6 +231,7 @@ public:
         return count;
     }
 
+    [[nodiscard]] const md::hotpath::ABArbitrator& arbitrator() const noexcept { return arbitrator_; }
     [[nodiscard]] std::uint64_t recovery_update_drops() const noexcept {
         return recovery_update_drops_.load(std::memory_order_relaxed);
     }
