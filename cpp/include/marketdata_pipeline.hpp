@@ -312,6 +312,14 @@ public:
         return total;
     }
 
+    [[nodiscard]] std::uint64_t archive_push_failures() const noexcept {
+        std::uint64_t total = 0;
+        for (const auto& partition : partitions_) {
+            total += partition.fanout_metrics().archive_push_failures;
+        }
+        return total;
+    }
+
     [[nodiscard]] std::size_t resolve_partition_for(std::uint64_t instrument_id,
                                                     std::uint64_t venue_seq) const noexcept {
         return router_.resolve_partition(instrument_id, venue_seq);

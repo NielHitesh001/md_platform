@@ -90,10 +90,72 @@ void test_prometheus_export() {
     assert(h_drain_ready.http_status == 503);  // Not ready during drain
 }
 
+void test_archive_ring_saturation_and_drain_reporting() {
+    class FailingSink final : public md::archive::IObjectSink {
+    public:
+        bool put_segment(std::uint64_t, const std::byte*, std::size_t) noexcept override {
+            return false;
+        }
+    };
+
+    // 1. Saturating archive ring without poll_archival increments archive_push_failures
+    //    and exports it in /metrics.
+    {
+        FailingSink sink;
+        MockReplay replay;
+        MarketDataPlatform<2, 8, 8, 4, 1> platform(sink, replay, /*venue_id=*/1, /*hot_threshold=*/10000);
+        for (std::uint64_t seq = 1; seq <= 20; ++seq) {
+            CanonicalEnvelope env{};
+            env.header.msg_type = MsgType::EquityL3;
+            env.header.instrument_id = 100;
+            env.header.venue_seq = seq;
+            env.set_payload(EquityL3Payload{.order_id = seq, .price_ns = 100, .size = 10});
+            platform.on_feed_packet(env, kFlagLineA, seq * 1000);
+        }
+        assert(platform.archive_push_failures() > 0);
+
+        PrometheusTextExporter<8192> prom;
+        TelemetryExporter::export_snapshot(platform, prom);
+        assert(prom.view().find("md_platform_archive_push_failures_total ") != std::string_view::npos);
+        assert(prom.view().find("md_platform_archive_push_failures_total 0\n") == std::string_view::npos);
+
+        // Shutdown drain with failing sink must report archival NOT flushed.
+        const auto drain = platform.graceful_shutdown_drain(
+            30'000,
+            [](const CanonicalEnvelope&) noexcept {},
+            [](const CanonicalEnvelope&) noexcept {});
+        assert(!drain.all_archival_flushed);
+        assert(platform.telemetry().archive_stats.upload_failures > 0);
+    }
+
+    // 2. Polling archival while ingesting prevents archive_push_failures when sink succeeds.
+    {
+        MockSink sink;
+        MockReplay replay;
+        MarketDataPlatform<2, 8, 8, 4, 1> platform(sink, replay, /*venue_id=*/1, /*hot_threshold=*/10000);
+        for (std::uint64_t seq = 1; seq <= 20; ++seq) {
+            CanonicalEnvelope env{};
+            env.header.msg_type = MsgType::EquityL3;
+            env.header.instrument_id = 100;
+            env.header.venue_seq = seq;
+            env.set_payload(EquityL3Payload{.order_id = seq, .price_ns = 100, .size = 10});
+            platform.on_feed_packet(env, kFlagLineA, seq * 1000);
+            platform.poll_archival(seq * 1000);
+        }
+        assert(platform.archive_push_failures() == 0);
+        const auto drain = platform.graceful_shutdown_drain(
+            30'000,
+            [](const CanonicalEnvelope&) noexcept {},
+            [](const CanonicalEnvelope&) noexcept {});
+        assert(drain.all_archival_flushed);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_prometheus_export();
+    test_archive_ring_saturation_and_drain_reporting();
     std::cout << "All C++20 metrics export checks passed!\n";
     return 0;
 }

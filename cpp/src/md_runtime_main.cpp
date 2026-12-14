@@ -505,6 +505,7 @@ int main(int argc, char** argv) {
         for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
             platform->poll_distribution(p, ts + 1000, [](const md::hotpath::CanonicalEnvelope&) noexcept {});
         }
+        platform->poll_archival(ts + 1000);
         if (log_lvl <= LogLevel::Info) {
             std::cout << "[INFO] Replayed file=" << replay_file
                       << " packets=" << rec_ingestor->stats().packets_received
@@ -536,6 +537,7 @@ int main(int argc, char** argv) {
                         platform->poll_distribution(
                             p, now_ns, [](const md::hotpath::CanonicalEnvelope&) noexcept {});
                     }
+                    platform->poll_archival(now_ns);
                     unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
                                            std::memory_order_release);
                 }
