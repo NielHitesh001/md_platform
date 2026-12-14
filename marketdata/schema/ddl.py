@@ -82,6 +82,7 @@ CORE_TABLE_DDL: dict[str, str] = {
             value DOUBLE NOT NULL,
             released_at TIMESTAMPTZ NOT NULL,
             source VARCHAR NOT NULL,
+            release_timing_unknown BOOLEAN NOT NULL DEFAULT FALSE,
             PRIMARY KEY (series_id, observation_date, released_at)
         );
     """,

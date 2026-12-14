@@ -50,6 +50,14 @@ class MarketDataStore:
         """Create all core tables and quality_log if they do not exist."""
         for table_name in ALL_TABLES:
             self.conn.execute(CORE_TABLE_DDL[table_name])
+        macro_cols = {
+            row[1] for row in self.conn.execute("PRAGMA table_info('macro_series')").fetchall()
+        }
+        if "release_timing_unknown" not in macro_cols:
+            self.conn.execute(
+                "ALTER TABLE macro_series "
+                "ADD COLUMN release_timing_unknown BOOLEAN DEFAULT FALSE"
+            )
         self._migrate_prices_daily_history()
 
     def _migrate_prices_daily_history(self) -> None:
@@ -89,6 +97,8 @@ class MarketDataStore:
             return 0
 
         deduped = df.unique(subset=list(key_columns), keep="last", maintain_order=True)
+        if table_name == "macro_series" and "release_timing_unknown" not in deduped.columns:
+            deduped = deduped.with_columns(pl.lit(False).alias("release_timing_unknown"))
         cols = [
             row[1] for row in self.conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()
         ]
