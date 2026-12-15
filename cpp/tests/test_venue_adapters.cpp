@@ -128,6 +128,35 @@ std::vector<std::byte> encode_itch_unknown(std::uint16_t len) {
     return msg;
 }
 
+std::vector<std::byte> encode_itch_add_mpid(std::uint16_t locate,
+                                           std::uint64_t ts,
+                                           std::uint64_t order_ref,
+                                           char side,
+                                           std::uint32_t shares,
+                                           std::uint32_t price_1e4) {
+    auto msg = encode_itch_add(locate, ts, order_ref, side, shares, price_1e4);
+    msg.resize(42, std::byte{0});
+    write_be16(msg, 0, 40);
+    msg[2] = static_cast<std::byte>('F');
+    return msg;
+}
+
+std::vector<std::byte> encode_itch_exec_price(std::uint16_t locate,
+                                              std::uint64_t ts,
+                                              std::uint64_t order_ref,
+                                              std::uint32_t shares,
+                                              std::uint32_t price_1e4) {
+    std::vector<std::byte> msg(36, std::byte{0});
+    write_be16(msg, 0, 34);
+    msg[2] = static_cast<std::byte>('C');
+    write_be16(msg, 3, locate);
+    write_be48(msg, 7, ts);
+    write_be64(msg, 13, order_ref);
+    write_be32(msg, 21, shares);
+    write_be32(msg, 32, price_1e4);
+    return msg;
+}
+
 std::vector<std::byte> encode_mdp_option_quote(std::uint64_t sec_id,
                                                std::uint64_t seq,
                                                std::uint64_t ts_ns,
@@ -197,6 +226,7 @@ void test_itch_adapter_and_platform_integration() {
     assert(driver.metrics().messages_decoded == 2);
     assert(driver.metrics().unsupported_messages == 1);
     assert(driver.metrics().malformed_packets == 0);
+    platform.poll_pending_reorder(2'003'000);
 
     // Verify L2 book inside TickerPlantPartition reflects 100 - 40 = 60 remaining at $150.25
     CanonicalEnvelope snap_env{};
@@ -209,6 +239,66 @@ void test_itch_adapter_and_platform_integration() {
     // Truncated trailing bytes -> NeedMoreData without crashing
     const auto trunc = itch.decode_next(m1.data(), 10, 1'004'000);
     assert(trunc.status == DecodeStatus::NeedMoreData);
+}
+
+void test_itch_delete_and_replace_update_book() {
+    Itch50Adapter<16> itch(1, 1);
+    FeedSessionDriver driver(itch);
+    MockSink sink;
+    MockReplay replay;
+    MarketDataPlatform<2, 64, 64, 4, 1> platform(sink, replay, 1, 10'000);
+    const std::array messages{
+        encode_itch_add(42, 1'000, 1, 'B', 100, 1'000'000),
+        encode_itch_add(42, 2'000, 2, 'B', 50, 990'000),
+        encode_itch_delete(42, 3'000, 1),
+        encode_itch_replace(42, 4'000, 2, 3, 100, 980'000),
+    };
+    std::uint64_t now = 10'000;
+    for (const auto& msg : messages) {
+        assert(driver.process_datagram(msg.data(), msg.size(), now,
+                                       [&](const CanonicalEnvelope& env) {
+                                           platform.on_feed_packet(env, kFlagLineA, now + 1);
+                                       }) == 1);
+        now += 1'000;
+    }
+    CanonicalEnvelope latest{};
+    OrderBookL2<5> book{};
+    assert(platform.read_book_snapshot(42, 4, latest, book));
+    assert(book.bid_levels == 1);
+    assert(book.bids[0].price_ns == 98'000'000'000LL);
+    assert(book.bids[0].size == 100);
+}
+
+void test_itch_order_table_reuses_terminal_slots() {
+    Itch50Adapter<8> itch(1, 1);
+    std::uint64_t timestamp = 1;
+    for (std::uint64_t i = 1; i <= 100'000; ++i) {
+        const auto add = encode_itch_add(42, timestamp++, i, 'B', 10, 1'000'000);
+        const auto added = itch.decode_next(add.data(), add.size(), timestamp++);
+        assert(added.status == DecodeStatus::Ok);
+        const auto del = encode_itch_delete(42, timestamp++, i);
+        const auto deleted = itch.decode_next(del.data(), del.size(), timestamp++);
+        assert(deleted.status == DecodeStatus::Ok);
+        const auto payload = deleted.envelope.get_payload<EquityL3Payload>();
+        assert(payload.order_id == i);
+        assert(payload.size == 10);
+    }
+    assert(itch.order_table_overflows() == 0);
+}
+
+void test_itch_attributed_add_and_execution_with_price() {
+    Itch50Adapter<16> itch(1, 1);
+    const auto add = encode_itch_add_mpid(42, 1'000, 77, 'S', 50, 1'000'000);
+    const auto added = itch.decode_next(add.data(), add.size(), 2'000);
+    assert(added.status == DecodeStatus::Ok);
+    const auto add_payload = added.envelope.get_payload<EquityL3Payload>();
+    assert(add_payload.order_id == 77 && add_payload.size == 50 && add_payload.side == 1);
+
+    const auto execution = encode_itch_exec_price(42, 3'000, 77, 50, 990'000);
+    const auto executed = itch.decode_next(execution.data(), execution.size(), 4'000);
+    assert(executed.status == DecodeStatus::Ok);
+    const auto exec_payload = executed.envelope.get_payload<EquityL3Payload>();
+    assert(exec_payload.action == 3 && exec_payload.size == 50 && exec_payload.price_ns == 99'000'000'000LL);
 }
 
 void test_mdp3_adapter() {
@@ -432,6 +522,9 @@ void test_itch_order_table_churn_and_unknown_order() {
 
 int main() {
     test_itch_adapter_and_platform_integration();
+    test_itch_delete_and_replace_update_book();
+    test_itch_order_table_reuses_terminal_slots();
+    test_itch_attributed_add_and_execution_with_price();
     test_mdp3_adapter();
     test_itch_unsupported_message_no_false_gap();
     test_itch_replace_updates_book();

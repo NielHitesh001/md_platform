@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from datetime import UTC, date, datetime
+from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +104,13 @@ class CsvAdapter(BaseAdapter):
         key_cols: tuple[str, ...] = spec["key_columns"]
         schema: dict[str, pl.DataType] = spec["schema"]
         source = source_label or self.source_name
-        now_utc = ingested_at or datetime.now(UTC)
+        now_utc = (
+            ingested_at.astimezone(UTC)
+            if ingested_at is not None and ingested_at.tzinfo is not None
+            else ingested_at.replace(tzinfo=UTC)
+            if ingested_at is not None
+            else None
+        )
 
         with path.open("r", encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f)
@@ -157,7 +164,7 @@ class CsvAdapter(BaseAdapter):
         table_name: str,
         raw: dict[str, str | None],
         default_source: str,
-        ingested_at: datetime,
+        ingested_at: datetime | None,
     ) -> dict[str, Any]:
         def req(col: str) -> str:
             val = raw.get(col)
@@ -169,9 +176,13 @@ class CsvAdapter(BaseAdapter):
 
         if table_name == "prices_daily":
             adj_raw = (raw.get("adj_close") or "").strip()
+            bar_date = _parse_date(req("date"))
+            available_at = ingested_at or datetime.combine(
+                bar_date, dt_time(23, 59, 59, 999999), tzinfo=UTC
+            )
             return {
                 "security_id": req("security_id"),
-                "date": _parse_date(req("date")),
+                "date": bar_date,
                 "open": _parse_float(req("open")),
                 "high": _parse_float(req("high")),
                 "low": _parse_float(req("low")),
@@ -179,7 +190,7 @@ class CsvAdapter(BaseAdapter):
                 "volume": _parse_float(req("volume")),
                 "adj_close": _parse_float(adj_raw) if adj_raw else None,
                 "source": row_source,
-                "ingested_at": ingested_at,
+                "ingested_at": available_at,
             }
         if table_name == "macro_series":
             return {

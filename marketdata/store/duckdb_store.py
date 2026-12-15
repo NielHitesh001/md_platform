@@ -50,6 +50,9 @@ class MarketDataStore:
         """Create all core tables and quality_log if they do not exist."""
         for table_name in ALL_TABLES:
             self.conn.execute(CORE_TABLE_DDL[table_name])
+        self.conn.execute(
+            "ALTER TABLE marketdata_events ADD COLUMN IF NOT EXISTS byte_order UTINYINT DEFAULT 1"
+        )
         macro_cols = {
             row[1] for row in self.conn.execute("PRAGMA table_info('macro_series')").fetchall()
         }
@@ -61,7 +64,7 @@ class MarketDataStore:
         self._migrate_prices_daily_history()
 
     def _migrate_prices_daily_history(self) -> None:
-        """Backfill prices_daily_history from existing prices_daily rows if missing."""
+        """Copy existing current price rows into the as-of revision table."""
         self.conn.execute(
             """
             INSERT INTO prices_daily_history (
@@ -96,9 +99,23 @@ class MarketDataStore:
         if df.is_empty():
             return 0
 
+        key_columns = tuple(key_columns)
         deduped = df.unique(subset=list(key_columns), keep="last", maintain_order=True)
         if table_name == "macro_series" and "release_timing_unknown" not in deduped.columns:
             deduped = deduped.with_columns(pl.lit(False).alias("release_timing_unknown"))
+        duplicate_keys = (
+            df.group_by(list(key_columns)).len().filter(pl.col("len") > 1).iter_rows(named=True)
+        )
+        duplicate_records = [
+            (
+                table_name,
+                "duplicate_key_dropped",
+                "|".join(str(row[column]) for column in key_columns),
+                f"dropped {row['len'] - 1} duplicate row(s) during upsert",
+                datetime.now(UTC),
+            )
+            for row in duplicate_keys
+        ]
         cols = [
             row[1] for row in self.conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()
         ]
@@ -114,11 +131,18 @@ class MarketDataStore:
             if table_name == "prices_daily":
                 self._upsert_prices_daily_with_history(view_name, cols, col_list)
             else:
-                self.conn.execute(
-                    f"DELETE FROM {table_name} USING {view_name} WHERE {join_cond}"
-                )
+                self.conn.execute(f"DELETE FROM {table_name} USING {view_name} WHERE {join_cond}")
                 self.conn.execute(
                     f"INSERT INTO {table_name} ({col_list}) SELECT {col_list} FROM {view_name}"
+                )
+            if duplicate_records:
+                self.conn.executemany(
+                    """
+                    INSERT INTO quality_log
+                        (table_name, rule_name, offending_key, reason, logged_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    duplicate_records,
                 )
             self.conn.execute("COMMIT")
         except Exception:
@@ -135,10 +159,10 @@ class MarketDataStore:
         cols: Sequence[str],
         col_list: str,
     ) -> None:
-        """Preserve first-seen ingested_at for identical rows and archive revisions."""
-        s_cols = ", ".join(f"s.{c}" for c in cols)
-        p_cols = ", ".join(f"p.{c}" for c in cols)
-        changed_cond = (
+        """Preserve the first availability time and retain changed row revisions."""
+        staging_cols = ", ".join(f"s.{column}" for column in cols)
+        current_cols = ", ".join(f"p.{column}" for column in cols)
+        changed = (
             "p.open IS DISTINCT FROM s.open "
             "OR p.high IS DISTINCT FROM s.high "
             "OR p.low IS DISTINCT FROM s.low "
@@ -147,11 +171,10 @@ class MarketDataStore:
             "OR p.adj_close IS DISTINCT FROM s.adj_close "
             "OR p.source IS DISTINCT FROM s.source"
         )
-        # Ensure any pre-existing prices_daily row is recorded in history before modification.
         self.conn.execute(
             f"""
             INSERT INTO prices_daily_history ({col_list})
-            SELECT {p_cols}
+            SELECT {current_cols}
             FROM prices_daily p
             JOIN {view_name} s
               ON p.security_id = s.security_id AND p.date = s.date
@@ -162,32 +185,29 @@ class MarketDataStore:
             WHERE h.security_id IS NULL
             """
         )
-        # Record new or changed rows in history.
         self.conn.execute(
             f"""
             INSERT OR REPLACE INTO prices_daily_history ({col_list})
-            SELECT {s_cols}
+            SELECT {staging_cols}
             FROM {view_name} s
             LEFT JOIN prices_daily p
               ON p.security_id = s.security_id AND p.date = s.date
-            WHERE p.security_id IS NULL OR ({changed_cond})
+            WHERE p.security_id IS NULL OR ({changed})
             """
         )
-        # Delete only changed rows from prices_daily; identical rows keep original ingested_at.
         self.conn.execute(
             f"""
             DELETE FROM prices_daily p
             USING {view_name} s
             WHERE p.security_id = s.security_id
               AND p.date = s.date
-              AND ({changed_cond})
+              AND ({changed})
             """
         )
-        # Insert new or replaced rows into prices_daily.
         self.conn.execute(
             f"""
             INSERT INTO prices_daily ({col_list})
-            SELECT {s_cols}
+            SELECT {staging_cols}
             FROM {view_name} s
             LEFT JOIN prices_daily p
               ON p.security_id = s.security_id AND p.date = s.date
@@ -212,6 +232,56 @@ class MarketDataStore:
             """,
             [table_name, rule_name, offending_key, reason, ts],
         )
+
+    def save_recovery_checkpoint(
+        self,
+        source_object_key: str,
+        *,
+        last_event_index: int,
+        events_processed: int,
+        last_venue_seq: str,
+        segment_sha256: str,
+        completed_at: datetime | None = None,
+    ) -> None:
+        """Commit the completed immutable source segment as an idempotent checkpoint."""
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO recovery_checkpoints (
+                source_object_key, last_event_index, events_processed, last_venue_seq,
+                segment_sha256, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                source_object_key,
+                last_event_index,
+                events_processed,
+                last_venue_seq,
+                segment_sha256,
+                completed_at or datetime.now(UTC),
+            ],
+        )
+
+    def get_recovery_checkpoint(self, source_object_key: str) -> dict[str, Any] | None:
+        """Return a completed segment checkpoint, if one exists."""
+        result = self.conn.execute(
+            """
+            SELECT source_object_key, last_event_index, events_processed, last_venue_seq,
+                   segment_sha256, completed_at
+            FROM recovery_checkpoints WHERE source_object_key = ?
+            """,
+            [source_object_key],
+        ).fetchone()
+        if result is None:
+            return None
+        columns = [
+            "source_object_key",
+            "last_event_index",
+            "events_processed",
+            "last_venue_seq",
+            "segment_sha256",
+            "completed_at",
+        ]
+        return dict(zip(columns, result, strict=True))
 
     def log_quality_batch(self, records: pl.DataFrame) -> int:
         """Append a batch of validation failures to ``quality_log``."""

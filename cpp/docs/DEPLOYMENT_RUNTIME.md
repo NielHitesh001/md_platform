@@ -3,7 +3,7 @@
 ## 1. Library vs. Runtime Separation
 
 - **Core Library (`cpp/include/`)**: Header-only C++20 (`md::hotpath`, `md::adapters`, `md::recovery`, `md::dist`, `md::archive`, `md::query`, `md::control`, `md::config`, `md::platform`, `md::ingest`). Contains no `main()` entrypoint. The allocation result is: zero allocations observed in these paths under this counter. Exact exercised functions, counter mechanisms, and platform limits are in [ADR_HOTPATH_INVARIANTS.md](ADR_HOTPATH_INVARIANTS.md).
-- **Thin Runtime Layer (`cpp/src/md_runtime_main.cpp`)**: Parses CLI flags and key=value configuration, validates CPU/NUMA assignments, wires UDP/recorded-feed ingestion, serves `/healthz`, `/readyz`, `/metrics` on a cold-path thread, and calls `graceful_shutdown_drain()` on `SIGTERM`/`SIGINT`. The runtime has no per-partition worker threads. On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured. Its replay client only logs requests, and its archival transport rejects uploads; these gaps prevent production use.
+- **Thin Runtime Layer (`cpp/src/md_runtime_main.cpp`)**: Parses CLI flags and key=value configuration, validates CPU/NUMA assignments, wires UDP/recorded-feed ingestion, serves `/healthz`, `/readyz`, `/metrics` on a cold-path thread, and calls `graceful_shutdown_drain()` on `SIGTERM`/`SIGINT`. The runtime has no per-partition worker threads. On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured. S3 uploads use libcurl SigV4 and verify acknowledged objects with HEAD; exchange recovery requests still only log and do not connect to a replay service.
 
 ---
 
@@ -11,8 +11,9 @@
 
 ```bash
 mkdir -p build
+# shellcheck disable=SC2046
 c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include \
-    cpp/src/md_runtime_main.cpp -o build/md_runtime
+    cpp/src/md_runtime_main.cpp $(curl-config --libs) -o build/md_runtime
 
 # Verify version & contract metadata
 ./build/md_runtime --version
@@ -26,6 +27,14 @@ md_runtime 1.0.0 (contract v1.0, wire v1)
 ---
 
 ## 3. Startup Command Examples
+
+The runtime links against libcurl (7.75 or newer for SigV4). To enable archival,
+set `s3_enabled = true`, configure `s3_bucket` and `s3_region`, and optionally set
+`s3_endpoint_url` for a path-style compatible endpoint. Credentials come from
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`;
+they are never written to the runtime config or logs. Uploads are retried with
+bounded exponential backoff and reported successful only after a signed HEAD
+request confirms the object size. Leave `s3_enabled = false` for startup checks.
 
 ### 3.1 Minimal (Default Built-in Config, Standby Feed, HTTP on `127.0.0.1:9100`)
 
@@ -61,17 +70,23 @@ For a non-blocking one-shot verification with Prometheus snapshot printed to std
 
 ### 3.4 With Recorded-Feed Replay
 
-The startup banner states `tcp_exchange_replay=not-live`. `--replay-file` reads a local capture; exchange replay requests remain logging-only.
+The startup banner states `tcp_exchange_replay=not-live`. `--replay-file` reads a local capture; exchange replay requests remain logging-only. Captures use an exchange-neutral container around MoldUDP64 packets:
 
-The `--replay-file <path>` flag ingests a binary capture formatted as `[4-byte big-endian length][MoldUDP64 datagram]...`:
+* Versioned `MDREC1\r\n` files contain repeated `[8-byte BE source timestamp in ns][4-byte BE packet length][MoldUDP64 datagram]` records. The runtime preserves each source timestamp as the packet ingress timestamp and uses timestamp deltas for playback pacing.
+* Legacy files contain repeated `[4-byte BE packet length][MoldUDP64 datagram]` records. They remain supported without source timestamps or timestamp-based pacing.
+* A zero or oversized length, truncated record, or decreasing timestamp in a versioned capture fails replay with exit code 2. Replay reads one record at a time and does not buffer the full capture.
+* `--replay-speed <factor>` sets timestamped playback speed (for example, `2` runs at twice recorded speed). Send `SIGUSR1` to the process to pause or resume replay. Speed must be finite and greater than zero.
 
 ```bash
 ./build/md_runtime \
   --config cpp/config/venue_equities.conf \
-  --replay-file build/sample_moldudp64.bin \
+  --replay-file build/sample_moldudp64.mdrec \
+  --replay-speed 1.0 \
   --oneshot \
   --metrics
 ```
+
+The versioned container is generic; exchange-specific packet decoding stays in the selected feed adapter. S3 archival wraps native `CanonicalEnvelope` records in an `MDSEG1` header with format version, byte order, record size, and count. Python's `marketdata process-s3-segment` imports MDSEG1 objects (little- and big-endian envelope fields) into DuckDB/Parquet, validates headers, aggregates ITCH executions into exchange-session OHLCV bars, runs quality checks, exports CSV/JSONL, and uploads verified artifacts under the selected output prefix. `marketdata recover-s3-prefix` replays uncheckpointed S3 segments idempotently. Format offsets and timestamp semantics are documented in [MDSEG1_FORMAT.md](MDSEG1_FORMAT.md). Exchange replay requests remain logging-only; this recovery command covers archived S3 segments, not missing exchange sequence ranges.
 
 ---
 

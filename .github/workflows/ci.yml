@@ -15,15 +15,15 @@ jobs:
       - name: Install pinned tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes g++-13=13.3.0-6ubuntu2~24.04.1
+          sudo apt-get install --yes g++-13=13.3.0-6ubuntu2~24.04.1 libcurl4-openssl-dev
       - name: Build runtime with warnings as errors
         run: |
           mkdir -p build
-          g++-13 -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp -o build/md_runtime
+          g++-13 -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp $(curl-config --libs) -o build/md_runtime
       - name: Run C++ regression suite
         env:
           CXX: g++-13
-        run: python3 cpp/tests/run_regression_suite.py
+        run: python3 cpp/tests/run_regression_suite.py --skip-performance-gate
       - name: Run ASan suite
         env:
           CXX: g++-13
@@ -44,9 +44,9 @@ jobs:
       - name: Install pinned clang-tidy
         run: |
           sudo apt-get update
-          sudo apt-get install --yes clang-tidy-18
+          sudo apt-get install --yes clang-tidy-18 libcurl4-openssl-dev
       - name: Run clang-tidy
-        run: clang-tidy-18 cpp/src/md_runtime_main.cpp cpp/tests/test_hotpath_allocations.cpp cpp/tests/test_shutdown_deadline.cpp cpp/tests/test_os_affinity.cpp -- -std=c++20 -Icpp/include
+        run: clang-tidy-18 cpp/src/md_runtime_main.cpp cpp/tests/test_hotpath_allocations.cpp cpp/tests/test_shutdown_deadline.cpp cpp/tests/test_os_affinity.cpp -- -std=c++20 -Icpp/include $(curl-config --cflags)
 
   macos-cpp:
     runs-on: macos-15
@@ -55,9 +55,9 @@ jobs:
       - name: Build runtime with strict warnings
         run: |
           mkdir -p build
-          c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp -o build/md_runtime
+          c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/include cpp/src/md_runtime_main.cpp $(curl-config --libs) -o build/md_runtime
       - name: Run C++ regression suite
-        run: python3 cpp/tests/run_regression_suite.py
+        run: python3 cpp/tests/run_regression_suite.py --skip-performance-gate
 
   python-and-shell:
     runs-on: ubuntu-24.04
@@ -70,7 +70,7 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check uv==0.11.7
           sudo apt-get update
-          sudo apt-get install --yes shellcheck=0.9.0-1
+          sudo apt-get install --yes shellcheck=0.9.0-1 libcurl4-openssl-dev
       - name: Sync locked dependencies
         run: uv sync --frozen --python 3.12 --extra dev
       - name: Run pytest

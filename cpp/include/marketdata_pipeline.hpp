@@ -138,6 +138,198 @@ public:
             return;
         }
         (void)poll_recovery_updates();
+        if (pending_count_ > 0 && now_ns >= oldest_pending_time() &&
+            now_ns - oldest_pending_time() >= kReorderWaitNs) {
+            process_oldest_pending();
+            drain_contiguous_pending();
+        }
+        if (!sequence_initialized_) {
+            arbitrator_.reset(env.header.venue_seq);
+            sequence_initialized_ = true;
+        }
+        if (pending_count_ == 0 &&
+            env.header.venue_seq == arbitrator_.next_expected_seq()) {
+            arbitrator_.accept_expected(env.header.venue_seq, line_flag);
+            if (recovery_tracker_.is_stale(env.header.instrument_id)) {
+                env.header.flags |= md::hotpath::kFlagStale;
+            }
+            route_accepted_packet(env, now_ns);
+            return;
+        }
+        const auto expected = arbitrator_.next_expected_seq();
+        if (env.header.venue_seq < expected) {
+            if (expected - env.header.venue_seq > kResyncDistance) {
+                reset_feed_session(env.header.venue_seq);
+            } else {
+                return;
+            }
+        }
+        if (env.header.venue_seq > arbitrator_.next_expected_seq() &&
+            env.header.venue_seq - arbitrator_.next_expected_seq() > kResyncDistance) {
+            reset_feed_session(env.header.venue_seq);
+        }
+        // Free a slot before handling a packet that has filled the reorder window.
+        // Otherwise the first packet just outside the window is processed directly,
+        // advances the expected sequence, and makes every buffered packet look stale.
+        if (pending_count_ == kReorderCapacity) {
+            process_oldest_pending();
+            drain_contiguous_pending();
+        }
+        if (env.header.venue_seq > arbitrator_.next_expected_seq() &&
+            env.header.venue_seq - arbitrator_.next_expected_seq() <= kReorderCapacity &&
+            pending_count_ < kReorderCapacity) {
+            if (!has_pending_sequence(env.header.venue_seq)) {
+                if (pending_count_ == 0 || now_ns < pending_oldest_time_ns_) {
+                    pending_oldest_time_ns_ = now_ns;
+                }
+                pending_[pending_count_++] = PendingPacket{env, line_flag, now_ns};
+            }
+            if (now_ns < oldest_pending_time() ||
+                now_ns - oldest_pending_time() < kReorderWaitNs) return;
+            process_oldest_pending();
+        } else {
+            process_ordered_packet(env, line_flag, now_ns);
+        }
+        drain_contiguous_pending();
+        while (pending_count_ == kReorderCapacity) {
+            process_oldest_pending();
+            drain_contiguous_pending();
+        }
+    }
+
+    void reset_feed_session(std::uint64_t initial_seq) noexcept {
+        arbitrator_.reset(initial_seq);
+        sequence_initialized_ = true;
+        pending_count_ = 0;
+        pending_oldest_time_ns_ = 0;
+    }
+
+    void on_feed_heartbeat(std::uint64_t next_sequence) noexcept {
+        if (!sequence_initialized_) {
+            arbitrator_.reset(next_sequence);
+            sequence_initialized_ = true;
+            return;
+        }
+        const auto expected = arbitrator_.next_expected_seq();
+        if (next_sequence > expected) {
+            alerts_.on_sequence_gap();
+            recovery_tracker_.mark_venue_stale(expected, next_sequence - 1);
+            (void)replay_client_.request_replay(md::recovery::ReplayRequest{
+                .venue_id = venue_id_,
+                .instrument_id = 0,
+                .from_seq = expected,
+                .to_seq = next_sequence - 1,
+            });
+        }
+    }
+
+    [[nodiscard]] std::uint64_t next_expected_feed_sequence() const noexcept {
+        return arbitrator_.next_expected_seq();
+    }
+
+    void poll_pending_reorder(std::uint64_t now_ns) noexcept {
+        while (pending_count_ > 0 && now_ns >= oldest_pending_time() &&
+               now_ns - oldest_pending_time() >= kReorderWaitNs) {
+            process_oldest_pending();
+            drain_contiguous_pending();
+        }
+    }
+
+    // Unsupported ITCH messages still consume venue sequence numbers. Advance
+    // arbitration without manufacturing a market-data event or a false gap.
+    void on_skipped_sequence(std::uint64_t venue_seq, std::uint8_t line_flag) noexcept {
+        const auto life = control_.lifecycle();
+        if (life == md::control::PlatformLifecycleState::Draining ||
+            life == md::control::PlatformLifecycleState::Stopped) return;
+        (void)poll_recovery_updates();
+        if (!sequence_initialized_) {
+            arbitrator_.reset(venue_seq);
+            sequence_initialized_ = true;
+        }
+        (void)arbitrator_.on_packet(venue_seq, line_flag);
+    }
+
+private:
+    static constexpr std::size_t kReorderCapacity = 64;
+    static constexpr std::uint64_t kResyncDistance = 1'000'000;
+    static constexpr std::uint64_t kReorderWaitNs = 100'000;
+
+    struct PendingPacket {
+        md::hotpath::CanonicalEnvelope envelope{};
+        std::uint8_t line_flag{0};
+        std::uint64_t queued_ns{0};
+    };
+
+    [[nodiscard]] bool has_pending_sequence(std::uint64_t seq) const noexcept {
+        for (std::size_t i = 0; i < pending_count_; ++i) {
+            if (pending_[i].envelope.header.venue_seq == seq) return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::uint64_t oldest_pending_time() const noexcept {
+        return pending_oldest_time_ns_;
+    }
+
+    void remove_pending_at(std::size_t index) noexcept {
+        const auto removed_time = pending_[index].queued_ns;
+        pending_[index] = pending_[--pending_count_];
+        if (pending_count_ == 0) {
+            pending_oldest_time_ns_ = 0;
+            return;
+        }
+        if (removed_time == pending_oldest_time_ns_) {
+            bool still_oldest = false;
+            for (std::size_t i = 0; i < pending_count_; ++i) {
+                if (pending_[i].queued_ns == pending_oldest_time_ns_) {
+                    still_oldest = true;
+                    break;
+                }
+            }
+            if (!still_oldest) {
+                pending_oldest_time_ns_ = pending_[0].queued_ns;
+                for (std::size_t i = 1; i < pending_count_; ++i) {
+                    if (pending_[i].queued_ns < pending_oldest_time_ns_) {
+                        pending_oldest_time_ns_ = pending_[i].queued_ns;
+                    }
+                }
+            }
+        }
+    }
+
+    void process_oldest_pending() noexcept {
+        if (pending_count_ == 0) return;
+        std::size_t oldest = 0;
+        for (std::size_t i = 1; i < pending_count_; ++i) {
+            if (pending_[i].envelope.header.venue_seq < pending_[oldest].envelope.header.venue_seq) {
+                oldest = i;
+            }
+        }
+        const auto packet = pending_[oldest];
+        remove_pending_at(oldest);
+        process_ordered_packet(packet.envelope, packet.line_flag, packet.queued_ns);
+    }
+
+    void drain_contiguous_pending() noexcept {
+        for (;;) {
+            const auto expected = arbitrator_.next_expected_seq();
+            std::size_t found = pending_count_;
+            for (std::size_t i = 0; i < pending_count_; ++i) {
+                if (pending_[i].envelope.header.venue_seq == expected) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found == pending_count_) return;
+            const auto packet = pending_[found];
+            remove_pending_at(found);
+            process_ordered_packet(packet.envelope, packet.line_flag, packet.queued_ns);
+        }
+    }
+
+    void process_ordered_packet(md::hotpath::CanonicalEnvelope env,
+                                std::uint8_t line_flag,
+                                std::uint64_t now_ns) noexcept {
         const std::uint64_t prev_expected = arbitrator_.next_expected_seq();
         const auto arb_res = arbitrator_.on_packet(env.header.venue_seq, line_flag);
         if (arb_res == md::hotpath::ArbResult::DuplicateDiscarded) [[unlikely]] {
@@ -162,10 +354,16 @@ public:
                 env.header.ingest_ts_ns);
             route_and_process(gap_env, now_ns);
             env.header.flags |= md::hotpath::kFlagStale;
-        } else if (recovery_tracker_.is_stale(env.header.instrument_id)) [[unlikely]] {
-            env.header.flags |= md::hotpath::kFlagStale;
         }
 
+        if (recovery_tracker_.is_stale(env.header.instrument_id)) [[unlikely]] {
+            env.header.flags |= md::hotpath::kFlagStale;
+        }
+        route_accepted_packet(env, now_ns);
+    }
+
+    void route_accepted_packet(md::hotpath::CanonicalEnvelope env,
+                               std::uint64_t now_ns) noexcept {
         // Single partition lookup reused for both hot-symbol migration check and dispatch.
         std::size_t pid = router_.resolve_partition(env.header.instrument_id, env.header.venue_seq);
         const auto rate = heatmap_.record(env.header.instrument_id, now_ns);
@@ -174,35 +372,21 @@ public:
             if (control_.trigger_migration(
                     router_, alerts_, env.header.instrument_id,
                     target_fast_lane, env.header.venue_seq)) {
+                md::hotpath::CanonicalEnvelope handoff_env{};
+                md::hotpath::OrderBookL2<5> handoff_book{};
+                if (partitions_[pid].read_book_snapshot(
+                        env.header.instrument_id, handoff_env, handoff_book)) {
+                    (void)partitions_[target_fast_lane].import_book_snapshot(handoff_env, handoff_book);
+                }
+                router_.complete_migration(
+                    env.header.instrument_id, partitions_[pid].partition_seq());
                 pid = router_.resolve_partition(env.header.instrument_id, env.header.venue_seq);
             }
         }
-
         process_on_partition(pid, env, now_ns);
     }
 
-    // Advances A/B arbitration sequence for unsupported/skipped protocol messages
-    // without emitting a market-data envelope or triggering false sequence gaps.
-    void on_skipped_sequence(std::uint64_t venue_seq, std::uint8_t line_flag) noexcept {
-        const auto life = control_.lifecycle();
-        if (life == md::control::PlatformLifecycleState::Draining ||
-            life == md::control::PlatformLifecycleState::Stopped) [[unlikely]] {
-            return;
-        }
-        (void)poll_recovery_updates();
-        const std::uint64_t prev_expected = arbitrator_.next_expected_seq();
-        const auto arb_res = arbitrator_.on_packet(venue_seq, line_flag);
-        if (arb_res == md::hotpath::ArbResult::GapDetected) [[unlikely]] {
-            alerts_.on_sequence_gap();
-            (void)replay_client_.request_replay(md::recovery::ReplayRequest{
-                .venue_id = venue_id_,
-                .instrument_id = 0,
-                .from_seq = prev_expected,
-                .to_seq = venue_seq - 1,
-            });
-        }
-    }
-
+public:
     // Replay workers enqueue updates here; only the feed owner applies them to partitions.
     void on_recovery_reconciled(md::hotpath::CanonicalEnvelope recovered_snapshot,
                                 std::uint64_t now_ns) noexcept {
@@ -224,20 +408,24 @@ public:
                 recovery_update_rejects_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            update.snapshot.header.flags |= md::hotpath::kFlagRecovered;
+            update.snapshot.header.flags |=
+                static_cast<std::uint8_t>(md::hotpath::kFlagRecovered | md::hotpath::kFlagSnapshot);
             route_and_process(update.snapshot, update.now_ns);
             ++count;
         }
         return count;
     }
 
-    [[nodiscard]] const md::hotpath::ABArbitrator& arbitrator() const noexcept { return arbitrator_; }
     [[nodiscard]] std::uint64_t recovery_update_drops() const noexcept {
         return recovery_update_drops_.load(std::memory_order_relaxed);
     }
 
     [[nodiscard]] std::uint64_t recovery_update_rejects() const noexcept {
         return recovery_update_rejects_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t recovery_stale_table_overflows() const noexcept {
+        return recovery_tracker_.stale_table_overflows();
     }
 
     // Drain distribution ring for M2M unconflated consumers + feed edge conflation for human UI.
@@ -304,18 +492,16 @@ public:
         return partitions_[partition_idx].fanout_metrics();
     }
 
+    [[nodiscard]] std::uint64_t archive_buffered_events() const noexcept {
+        std::uint64_t total = 0;
+        for (const auto& agent : archive_agents_) total += agent.buffered_events();
+        return total;
+    }
+
     [[nodiscard]] std::uint64_t lvc_insert_failures() const noexcept {
         std::uint64_t total = 0;
         for (const auto& partition : partitions_) {
             total += partition.lvc_insert_failures();
-        }
-        return total;
-    }
-
-    [[nodiscard]] std::uint64_t archive_push_failures() const noexcept {
-        std::uint64_t total = 0;
-        for (const auto& partition : partitions_) {
-            total += partition.fanout_metrics().archive_push_failures;
         }
         return total;
     }
@@ -396,12 +582,27 @@ public:
         return hops_;
     }
 
+    [[nodiscard]] const md::hotpath::ABArbitrator& arbitrator() const noexcept {
+        return arbitrator_;
+    }
+
+    [[nodiscard]] std::uint64_t archive_push_failures() const noexcept {
+        std::uint64_t total = 0;
+        for (const auto& partition : partitions_) {
+            total += partition.fanout_metrics().archive_push_failures;
+        }
+        return total;
+    }
+
     [[nodiscard]] md::control::HealthStatus health_status() const noexcept {
         double max_dist = 0.0;
         double max_arch = 0.0;
         md::archive::ArchiveTelemetry agg_arch{};
         collect_ring_and_archive_stats(max_dist, max_arch, agg_arch);
-        return control_.check_health(alerts_, agg_arch, max_dist, max_arch);
+        auto health = control_.check_health(alerts_, agg_arch, max_dist, max_arch);
+        health.degraded = health.degraded || lvc_insert_failures() != 0 ||
+                          recovery_tracker_.stale_table_overflows() != 0;
+        return health;
     }
 
     [[nodiscard]] md::control::PlatformTelemetrySnapshot telemetry() const noexcept {
@@ -502,6 +703,10 @@ private:
     std::uint32_t venue_id_;
     md::recovery::IReplayClient& replay_client_;
     md::hotpath::ABArbitrator arbitrator_{1};
+    bool sequence_initialized_{false};
+    std::array<PendingPacket, kReorderCapacity> pending_{};
+    std::size_t pending_count_{0};
+    std::uint64_t pending_oldest_time_ns_{0};
     md::recovery::InstrumentRecoveryTracker<MaxInstruments> recovery_tracker_{};
     RecoveryUpdateQueue<64> recovery_updates_{};
     std::atomic<std::uint64_t> recovery_update_drops_{0};

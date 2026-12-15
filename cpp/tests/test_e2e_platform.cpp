@@ -75,6 +75,7 @@ int main() {
 
     // 3. Gap (seq 3 missed, seq 4 arrives) -> GapNotice + replay request + stale flag
     platform.on_feed_packet(make_eq_tick(42, 4, 102'000'000'000LL, 1'005'000), kFlagLineA, 1'006'000);
+    platform.poll_pending_reorder(2'006'000);
     assert(replay.calls == 1);
     assert(replay.last_req.from_seq == 3);
     assert(replay.last_req.to_seq == 3);

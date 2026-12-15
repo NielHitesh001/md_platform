@@ -37,6 +37,7 @@ class AdapterResult:
     data: pl.DataFrame
     source: str
     report: ValidationReport = field(default_factory=ValidationReport)
+    metadata: dict[str, object] = field(default_factory=dict)
 
 
 class BaseAdapter(ABC):

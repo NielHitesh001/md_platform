@@ -48,7 +48,11 @@ int main() {
 
     MultiHopLatencyTracker hops;
     hops.record_hops(1'000, 2'000, 4'000, 9'000);
-    assert(hops.wire_to_fh().count() == 1);
+    assert(hops.wire_to_fh().count() == 0);
+    assert(hops.fh_to_tp().count() == 0);
+    assert(hops.tp_to_dist().count() == 0);
+    assert(hops.end_to_end().count() == 1);
+    assert(hops.end_to_end().bucket(2) == 1);
     assert(hops.end_to_end().count() == 1);
 
     AlertCounters alerts;
@@ -93,6 +97,17 @@ int main() {
     // Advance 1 second -> bucket refills -> flush succeeds
     assert(agent.try_flush(2'000'002'000ULL));
     assert(agent.telemetry().segments_flushed == 3);
+
+    SpscRingBuffer<CanonicalEnvelope, 8> sparse_ring;
+    MockObjectSink sparse_sink;
+    BackgroundUploadAgent<8, 4> sparse_agent(sparse_ring, sparse_sink, 512, 10);
+    CanonicalEnvelope sparse_env{};
+    sparse_env.header.venue_seq = 1;
+    assert(sparse_ring.try_push(sparse_env));
+    sparse_agent.poll_once(10);
+    assert(sparse_sink.put_calls == 0);
+    sparse_agent.poll_once(1'000'000'010ULL);
+    assert(sparse_sink.put_calls == 1);
 
     // 3. Entitlements Cache + Distribution Gateway
     EntitlementsCache<64> ent_cache;

@@ -208,7 +208,8 @@ private:
                 int no_sigpipe = 1;
                 (void)::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
 #endif
-                constexpr timeval kClientTimeout{1, 0};
+                // Bound a slow or idle client so the serial control loop remains responsive.
+                constexpr timeval kClientTimeout{0, 100'000};
                 (void)::setsockopt(
                     client_fd, SOL_SOCKET, SO_RCVTIMEO, &kClientTimeout, sizeof(kClientTimeout));
                 (void)::setsockopt(
@@ -238,9 +239,17 @@ private:
             send_response(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"bad_request\"}\n");
             return;
         }
+        if (req_sv.substr(0, sp1) != "GET") {
+            send_response(client_fd, 405, "Method Not Allowed", "application/json",
+                          "{\"error\":\"method_not_allowed\"}\n");
+            return;
+        }
         const auto rest = req_sv.substr(sp1 + 1);
         const auto sp2 = rest.find(' ');
-        const std::string_view path = (sp2 == std::string_view::npos) ? rest : rest.substr(0, sp2);
+        std::string_view path = (sp2 == std::string_view::npos) ? rest : rest.substr(0, sp2);
+        if (const auto query = path.find('?'); query != std::string_view::npos) {
+            path = path.substr(0, query);
+        }
 
         if (path == "/healthz") {
             const auto health = platform.health_status();
@@ -257,9 +266,7 @@ private:
         if (path == "/readyz") {
             auto health = platform.health_status();
             const bool conn = (feed_connected == nullptr) ? true : feed_connected->load(std::memory_order_acquire);
-            const std::uint64_t gaps =
-                (unrecovered_gaps == nullptr) ? 0 : unrecovered_gaps->load(std::memory_order_acquire);
-            if (!conn || gaps > 0) {
+            if (!conn) {
                 health.ready = false;
             }
             std::array<char, 1024> body{};
@@ -282,13 +289,21 @@ private:
                 prom.write_counter("ingest_parse_errors_total", ingest_stats->parse_errors);
                 prom.write_counter("ingest_os_drops_total", ingest_stats->packets_dropped_os);
                 prom.write_counter("ingest_heartbeats_total", ingest_stats->heartbeats_received);
+                prom.write_counter("ingest_heartbeat_tail_gaps_total", ingest_stats->heartbeat_tail_gaps);
+                prom.write_counter("ingest_source_filtered_total", ingest_stats->packets_filtered_source);
                 prom.write_counter("ingest_end_of_session_total", ingest_stats->end_of_session_received);
+                prom.write_counter("order_table_overflows_total", ingest_stats->order_table_overflows);
             }
             const bool conn = (feed_connected == nullptr) ? true : feed_connected->load(std::memory_order_acquire);
             const std::uint64_t gaps =
                 (unrecovered_gaps == nullptr) ? 0 : unrecovered_gaps->load(std::memory_order_acquire);
             prom.write_gauge("feed_connected", conn ? 1.0 : 0.0);
             prom.write_gauge("unrecovered_gaps", static_cast<double>(gaps));
+            if (prom.truncated()) {
+                send_response(client_fd, 503, "Service Unavailable", "application/json",
+                              "{\"error\":\"metrics_truncated\"}\n");
+                return;
+            }
             send_response(client_fd,
                           200,
                           "OK",

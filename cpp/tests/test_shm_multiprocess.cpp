@@ -2,10 +2,15 @@
 #include "shm_ipc_transport.hpp"
 
 #include <cassert>
+#include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <fcntl.h>
+#include <string>
+#include <vector>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -96,7 +101,7 @@ void test_multiprocess_shm_ipc() {
 
     for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
         platform->poll_distribution(p, 2'000'000, [&](const CanonicalEnvelope& env) {
-            bus.publish_unconflated(env);
+            bus.publish_unconflated(env, 1);
         });
     }
     assert(bus.metrics().unconflated_published == kCount);
@@ -153,11 +158,100 @@ void test_multiprocess_socket_wire_sender() {
     assert(remote.publish(make_msg(66, 99)) == PublishStatus::Disconnected);
 }
 
+void test_socket_sender_resumes_partial_frames_and_suppresses_sigpipe() {
+    int sv[2]{-1, -1};
+    assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    int sndbuf = 4096;
+    assert(::setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) == 0);
+    for (int fd : sv) {
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        assert(flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0);
+    }
+
+    std::vector<std::byte> expected(1U << 20);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<std::byte>((i * 37U) & 0xFFU);
+    }
+    PosixSocketWireSender sender(sv[0]);
+    std::vector<std::byte> received;
+    received.reserve(expected.size());
+    std::array<std::byte, 8192> buffer{};
+    bool completed = false;
+    while (!completed) {
+        const auto status = sender.send_frame(expected.data(), expected.size());
+        assert(status == PublishStatus::Backpressure || status == PublishStatus::Ok);
+        completed = status == PublishStatus::Ok;
+        for (;;) {
+            const ssize_t n = ::recv(sv[1], buffer.data(), buffer.size(), 0);
+            if (n > 0) {
+                received.insert(received.end(), buffer.begin(), buffer.begin() + n);
+                continue;
+            }
+            assert(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+            break;
+        }
+    }
+    while (received.size() < expected.size()) {
+        const ssize_t n = ::recv(sv[1], buffer.data(), buffer.size(), 0);
+        if (n > 0) received.insert(received.end(), buffer.begin(), buffer.begin() + n);
+        else assert(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    }
+    assert(received == expected);
+    ::close(sv[0]);
+    ::close(sv[1]);
+
+    int broken[2]{-1, -1};
+    assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, broken) == 0);
+    ::close(broken[1]);
+    PosixSocketWireSender no_sigpipe(broken[0]);
+    const std::byte one{1};
+    assert(no_sigpipe.send_frame(&one, 1) == PublishStatus::Disconnected);
+}
+
+void test_named_shm_exclusive_create_and_short_attach() {
+    assert(!md::dist::detail::shared_region_size_is_valid(16, 1024));
+    assert(md::dist::detail::shared_region_size_is_valid(1024, 1024));
+    const std::string name = "/mds_" + std::to_string(::getpid());
+    (void)::shm_unlink(name.c_str());
+    PosixShmRing<8> creator;
+    assert(creator.open_named(name.c_str(), true));
+    PosixShmRing<8> duplicate;
+    assert(!duplicate.open_named(name.c_str(), true));
+    PosixShmRing<8> attached;
+    assert(attached.open_named(name.c_str(), false));
+    attached.close_mapping();
+    creator.close_mapping();
+    assert(::shm_unlink(name.c_str()) == 0);
+
+    const std::string short_name = name + "_s";
+    (void)::shm_unlink(short_name.c_str());
+    const int fd = ::shm_open(short_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(fd >= 0);
+    struct RegionHeader {
+        std::uint64_t magic;
+        std::uint32_t wire_version;
+        std::uint32_t ring_capacity;
+    } header{PosixShmRing<1024>::kMagic, md::version::kCanonicalWireVersion, 1024};
+    assert(::ftruncate(fd, static_cast<off_t>(sizeof(RegionHeader))) == 0);
+    void* header_mapping = ::mmap(
+        nullptr, sizeof(header), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    assert(header_mapping != MAP_FAILED);
+    std::memcpy(header_mapping, &header, sizeof(header));
+    assert(::msync(header_mapping, sizeof(header), MS_SYNC) == 0);
+    assert(::munmap(header_mapping, sizeof(header)) == 0);
+    ::close(fd);
+    PosixShmRing<1024> short_attach;
+    assert(!short_attach.open_named(short_name.c_str(), false));
+    assert(::shm_unlink(short_name.c_str()) == 0);
+}
+
 }  // namespace
 
 int main() {
     test_multiprocess_shm_ipc();
     test_multiprocess_socket_wire_sender();
+    test_socket_sender_resumes_partial_frames_and_suppresses_sigpipe();
+    test_named_shm_exclusive_create_and_short_attach();
     std::cout << "All C++20 multi-process SHM & socket IPC checks passed!\n";
     return 0;
 }

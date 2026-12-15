@@ -3,6 +3,7 @@
 #include <array>
 #include <cassert>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 using namespace md::hotpath;
@@ -22,6 +23,14 @@ public:
     }
     std::uint64_t segments{0};
     std::size_t bytes{0};
+};
+
+class FailOnceSink final : public IObjectSink {
+public:
+    bool put_segment(std::uint64_t, const std::byte*, std::size_t) noexcept override {
+        return calls++ > 0;
+    }
+    std::uint64_t calls{0};
 };
 
 class MockReplay final : public IReplayClient {
@@ -147,10 +156,45 @@ void test_snapshot_and_hot_plus_deep_history() {
     assert(trunc_res.truncated);
 }
 
+void test_tee_sink_does_not_duplicate_failed_segments() {
+    HotTickStore<8> hot_store;
+    FailOnceSink downstream;
+    HotStoreTeeSink<8> tee(hot_store, downstream);
+    const auto env = make_tick(7, 1, 100, 1'000);
+    assert(!tee.put_segment(1, reinterpret_cast<const std::byte*>(&env), sizeof(env)));
+    assert(hot_store.total_appended() == 0);
+    assert(tee.put_segment(1, reinterpret_cast<const std::byte*>(&env), sizeof(env)));
+    assert(hot_store.total_appended() == 1);
+}
+
+void test_hot_tick_store_concurrent_read_is_race_free() {
+    HotTickStore<8> store;
+    std::atomic<bool> done{false};
+    std::thread reader([&] {
+        std::array<CanonicalEnvelope, 8> out{};
+        while (!done.load(std::memory_order_acquire)) {
+            bool truncated = false;
+            const auto n = store.query_range(99, 0, UINT64_MAX, out.data(), out.size(), truncated);
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto payload = out[i].get_payload<EquityL3Payload>();
+                assert(payload.order_id == out[i].header.venue_seq);
+                assert(payload.price_ns == static_cast<std::int64_t>(payload.order_id * 10));
+            }
+        }
+    });
+    for (std::uint64_t seq = 1; seq <= 50'000; ++seq) {
+        store.append(make_tick(99, seq, static_cast<std::int64_t>(seq * 10), seq));
+    }
+    done.store(true, std::memory_order_release);
+    reader.join();
+}
+
 }  // namespace
 
 int main() {
     test_snapshot_and_hot_plus_deep_history();
+    test_tee_sink_does_not_duplicate_failed_segments();
+    test_hot_tick_store_concurrent_read_is_race_free();
     std::cout << "All C++20 query-path checks passed!\n";
     return 0;
 }

@@ -85,6 +85,10 @@ public:
     [[nodiscard]] PublishStatus publish(
         const md::hotpath::CanonicalEnvelope& env) noexcept override {
         if (!sender_.is_connected()) return PublishStatus::Disconnected;
+        if (count_ == BatchCap) {
+            const auto flush_status = flush();
+            if (flush_status != PublishStatus::Ok) return flush_status;
+        }
         batch_[count_++] = env;
         if (count_ == BatchCap) {
             return flush();
@@ -129,6 +133,11 @@ public:
         std::uint32_t subscriber_id{0};
         DeliveryMode mode{DeliveryMode::Denied};
         DepthLevel max_depth{DepthLevel::None};
+        EntitlementKey key{};
+        DeliveryMode requested_mode{DeliveryMode::Denied};
+        DepthLevel requested_depth{DepthLevel::None};
+        const void* cache{nullptr};
+        EntitlementRule (*lookup_rule)(const void*, const EntitlementKey&) noexcept{nullptr};
         IDistributionTransport* transport{nullptr};
         bool occupied{false};
     };
@@ -151,6 +160,14 @@ public:
                     .subscriber_id = subscriber_id,
                     .mode = decision.mode,
                     .max_depth = decision.max_depth,
+                    .key = key,
+                    .requested_mode = requested_mode,
+                    .requested_depth = requested_depth,
+                    .cache = &gateway.cache(),
+                    .lookup_rule = [](const void* cache, const EntitlementKey& lookup_key) noexcept {
+                        return static_cast<const EntitlementsCache<TableSize>*>(cache)->lookup(
+                            lookup_key);
+                    },
                     .transport = &transport,
                     .occupied = true,
                 };
@@ -161,11 +178,17 @@ public:
     }
 
     // M2M unconflated fan-out (SHM IPC / RDMA): never touches conflated subscribers.
-    void publish_unconflated(const md::hotpath::CanonicalEnvelope& env) noexcept {
-        for (const auto& s : subscribers_) {
+    void publish_unconflated(const md::hotpath::CanonicalEnvelope& env,
+                             std::uint16_t venue_id) noexcept {
+        for (auto& s : subscribers_) {
             if (!s.occupied || s.mode != DeliveryMode::UnconflatedRealTime || s.transport == nullptr) {
                 continue;
             }
+            if (!still_authorized(s, env, venue_id)) {
+                s.occupied = false;
+                continue;
+            }
+            if (!within_requested_depth(s, env)) continue;
             const auto st = s.transport->publish(env);
             if (st == PublishStatus::Ok) {
                 ++metrics_.unconflated_published;
@@ -178,11 +201,17 @@ public:
     }
 
     // Edge-conflated fan-out (Human UI / TCP-gRPC): isolated from M2M unconflated subscribers.
-    void publish_conflated(const md::hotpath::CanonicalEnvelope& env) noexcept {
-        for (const auto& s : subscribers_) {
+    void publish_conflated(const md::hotpath::CanonicalEnvelope& env,
+                           std::uint16_t venue_id) noexcept {
+        for (auto& s : subscribers_) {
             if (!s.occupied || s.mode != DeliveryMode::ConflatedRealTime || s.transport == nullptr) {
                 continue;
             }
+            if (!still_authorized(s, env, venue_id)) {
+                s.occupied = false;
+                continue;
+            }
+            if (!within_requested_depth(s, env)) continue;
             const auto st = s.transport->publish(env);
             if (st == PublishStatus::Ok) {
                 ++metrics_.conflated_published;
@@ -197,6 +226,34 @@ public:
     [[nodiscard]] const FanoutMetrics& metrics() const noexcept { return metrics_; }
 
 private:
+    [[nodiscard]] static bool within_requested_depth(
+        const SubscriberSlot& subscriber,
+        const md::hotpath::CanonicalEnvelope& env) noexcept {
+        if (env.header.msg_type == md::hotpath::MsgType::EquityL3 ||
+            env.header.msg_type == md::hotpath::MsgType::EquityL3Replace) {
+            return static_cast<std::uint8_t>(subscriber.requested_depth) >=
+                   static_cast<std::uint8_t>(DepthLevel::L3);
+        }
+        return true;
+    }
+
+    [[nodiscard]] static bool still_authorized(
+        const SubscriberSlot& subscriber,
+        const md::hotpath::CanonicalEnvelope& env,
+        std::uint16_t venue_id) noexcept {
+        if (subscriber.lookup_rule == nullptr || subscriber.cache == nullptr ||
+            subscriber.key.venue_id != venue_id ||
+            subscriber.key.asset_class != env.header.asset_class) {
+            return false;
+        }
+        const auto rule = subscriber.lookup_rule(subscriber.cache, subscriber.key);
+        return EntitlementsCache<1>::valid_rule(rule) && rule.mode != DeliveryMode::Denied &&
+               static_cast<std::uint8_t>(subscriber.requested_mode) <=
+                   static_cast<std::uint8_t>(rule.mode) &&
+               static_cast<std::uint8_t>(subscriber.requested_depth) <=
+                   static_cast<std::uint8_t>(rule.max_depth);
+    }
+
     std::array<SubscriberSlot, MaxSubscribers> subscribers_{};
     FanoutMetrics metrics_{};
 };

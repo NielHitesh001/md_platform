@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <type_traits>
 
 namespace md::hotpath {
@@ -24,6 +25,7 @@ enum class MsgType : std::uint8_t {
     EquityL3 = 1,
     OptionQuote = 2,
     FixedIncomeQuote = 3,
+    EquityL3Replace = 4,
     GapNotice = 250,
     StaleNotice = 251,
 };
@@ -34,6 +36,7 @@ enum MsgFlags : std::uint8_t {
     kFlagLineB = 1 << 1,
     kFlagRecovered = 1 << 2,
     kFlagStale = 1 << 3,
+    kFlagSnapshot = 1 << 4,
 };
 
 // Fixed 48-byte canonical header, naturally aligned, trivially copyable for zero-copy IPC/rings.
@@ -62,10 +65,21 @@ struct alignas(8) EquityL3Payload {
     std::uint8_t side{0};    // 0 = Bid, 1 = Ask
     std::uint8_t action{0};  // 0 = Add, 1 = Modify, 2 = Cancel, 3 = Execute
     std::uint16_t reserved{0};
-    std::int64_t old_price_ns{0};
-    std::uint32_t old_size{0};
-    std::uint32_t reserved2{0};
 };
+
+struct alignas(8) EquityReplacePayload {
+    std::uint64_t order_id{0};
+    std::int64_t previous_price_ns{0};
+    std::uint32_t previous_size{0};
+    std::uint8_t previous_side{0};
+    std::array<std::uint8_t, 3> padding{};
+    std::int64_t price_ns{0};
+    std::uint32_t size{0};
+    std::uint8_t side{0};
+    std::array<std::uint8_t, 3> tail_padding{};
+};
+static_assert(sizeof(EquityL3Payload) == 24);
+static_assert(sizeof(EquityReplacePayload) == 40);
 
 struct alignas(8) OptionQuotePayload {
     std::int64_t bid_price_ns{0};
@@ -190,6 +204,20 @@ class ABArbitrator {
 public:
     explicit ABArbitrator(std::uint64_t initial_seq = 1) noexcept : next_seq_(initial_seq) {}
 
+    void reset(std::uint64_t initial_seq) noexcept {
+        next_seq_ = initial_seq;
+        gaps_detected_ = 0;
+        duplicates_discarded_ = 0;
+        line_a_wins_ = 0;
+        line_b_wins_ = 0;
+    }
+
+    void accept_expected(std::uint64_t venue_seq, std::uint8_t line_flag) noexcept {
+        next_seq_ = venue_seq + 1;
+        if (line_flag & kFlagLineA) ++line_a_wins_;
+        if (line_flag & kFlagLineB) ++line_b_wins_;
+    }
+
     [[nodiscard]] ArbResult on_packet(std::uint64_t venue_seq, std::uint8_t line_flag) noexcept {
         if (venue_seq < next_seq_) {
             ++duplicates_discarded_;
@@ -258,6 +286,30 @@ struct OrderBookL2 {
         }
     }
 
+    void apply_equity_replace(const EquityReplacePayload& p) noexcept {
+        EquityL3Payload remove{};
+        remove.price_ns = p.previous_price_ns;
+        remove.size = p.previous_size;
+        remove.side = p.previous_side;
+        remove.action = 2;
+        if (remove.side == 0) apply_side(bids, bid_levels, remove, true);
+        else apply_side(asks, ask_levels, remove, false);
+        EquityL3Payload add{};
+        add.order_id = p.order_id;
+        add.price_ns = p.price_ns;
+        add.size = p.size;
+        add.side = p.side;
+        if (add.side == 0) apply_side(bids, bid_levels, add, true);
+        else apply_side(asks, ask_levels, add, false);
+    }
+
+    void clear() noexcept {
+        bids = {};
+        asks = {};
+        bid_levels = 0;
+        ask_levels = 0;
+    }
+
     void apply_top_of_book(std::int64_t bid_px,
                            std::uint32_t bid_sz,
                            std::int64_t ask_px,
@@ -265,10 +317,16 @@ struct OrderBookL2 {
         if (bid_sz > 0) {
             bids[0] = PriceLevel{.price_ns = bid_px, .size = bid_sz, .order_count = 1};
             if (bid_levels == 0) bid_levels = 1;
+        } else {
+            bids = {};
+            bid_levels = 0;
         }
         if (ask_sz > 0) {
             asks[0] = PriceLevel{.price_ns = ask_px, .size = ask_sz, .order_count = 1};
             if (ask_levels == 0) ask_levels = 1;
+        } else {
+            asks = {};
+            ask_levels = 0;
         }
     }
 
@@ -331,20 +389,13 @@ private:
         if (p.action == 0) {  // Add
             add_to_levels(levels, count, p.price_ns, p.size, descending);
         } else if (p.action == 1) {  // Modify / Replace
-            if (p.old_size > 0 || p.old_price_ns != 0) {
-                remove_from_levels(levels, count, p.old_price_ns, p.old_size, /*decrement_order_count=*/true);
-                if (p.size > 0) {
-                    add_to_levels(levels, count, p.price_ns, p.size, descending);
-                }
-            } else {
-                for (std::size_t i = 0; i < count; ++i) {
-                    if (levels[i].price_ns == p.price_ns) {
-                        levels[i].size = p.size;
-                        if (p.size == 0) {
-                            remove_at(levels, count, i);
-                        }
-                        return;
+            for (std::size_t i = 0; i < count; ++i) {
+                if (levels[i].price_ns == p.price_ns) {
+                    levels[i].size = p.size;
+                    if (p.size == 0) {
+                        remove_at(levels, count, i);
                     }
+                    return;
                 }
             }
         } else if (p.action == 2 || p.action == 3) {  // Cancel or Execute
@@ -404,6 +455,7 @@ class LatestValueCache {
     };
 
 public:
+    enum class SnapshotReadResult : std::uint8_t { Found, NotFound, Contended };
     struct Slot {
         std::atomic<std::uint64_t> seq_lock{0};
         std::atomic<std::uint64_t> instrument_id{0};
@@ -436,10 +488,34 @@ public:
         return false;
     }
 
-    [[nodiscard]] const CanonicalEnvelope* get(std::uint64_t instrument_id) const noexcept {
-        thread_local CanonicalEnvelope snapshot{};
+    bool restore_snapshot(const CanonicalEnvelope& env,
+                         const OrderBookL2<DepthLevels>& book) noexcept {
+        const auto idx = env.header.instrument_id % MaxInstruments;
+        for (std::size_t i = 0; i < MaxInstruments; ++i) {
+            auto& slot = slots_[(idx + i) % MaxInstruments];
+            if (!slot.occupied.load(std::memory_order_acquire) ||
+                slot.instrument_id.load(std::memory_order_relaxed) == env.header.instrument_id) {
+                const auto seq = slot.seq_lock.load(std::memory_order_relaxed);
+                slot.seq_lock.store(seq + 1, std::memory_order_seq_cst);
+                slot.instrument_id.store(env.header.instrument_id, std::memory_order_relaxed);
+                slot.latest.store(env);
+                slot.writer_book = book;
+                slot.book.store(book);
+                slot.occupied.store(true, std::memory_order_relaxed);
+                slot.seq_lock.store(seq + 2, std::memory_order_seq_cst);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::optional<CanonicalEnvelope> get(
+        std::uint64_t instrument_id) const noexcept {
+        CanonicalEnvelope snapshot{};
         OrderBookL2<DepthLevels> book{};
-        return try_read_snapshot(instrument_id, snapshot, book) ? &snapshot : nullptr;
+        return read_snapshot(instrument_id, snapshot, book) == SnapshotReadResult::Found
+                   ? std::optional<CanonicalEnvelope>{snapshot}
+                   : std::nullopt;
     }
 
     // Wait-free / optimistic-read snapshot for off-hot-path query readers.
@@ -447,31 +523,46 @@ public:
     [[nodiscard]] bool try_read_snapshot(std::uint64_t instrument_id,
                                          CanonicalEnvelope& out_env,
                                          OrderBookL2<DepthLevels>& out_book) const noexcept {
+        return read_snapshot(instrument_id, out_env, out_book) == SnapshotReadResult::Found;
+    }
+
+    [[nodiscard]] SnapshotReadResult read_snapshot(
+        std::uint64_t instrument_id,
+        CanonicalEnvelope& out_env,
+        OrderBookL2<DepthLevels>& out_book) const noexcept {
         const auto idx = instrument_id % MaxInstruments;
         for (std::size_t i = 0; i < MaxInstruments; ++i) {
             const auto& slot = slots_[(idx + i) % MaxInstruments];
-            if (!slot.occupied.load(std::memory_order_acquire)) return false;
+            if (!slot.occupied.load(std::memory_order_acquire)) return SnapshotReadResult::NotFound;
             if (slot.instrument_id.load(std::memory_order_relaxed) == instrument_id) {
-                for (int attempt = 0; attempt < 4; ++attempt) {
+                for (int attempt = 0; attempt < 16; ++attempt) {
                     const auto s1 = slot.seq_lock.load(std::memory_order_seq_cst);
-                    if ((s1 & 1ULL) != 0ULL) continue;
+                    if ((s1 & 1ULL) != 0ULL) {
+                        for (int spin = 0; spin < (1 << (attempt < 6 ? attempt : 6)); ++spin) {
+                            std::atomic_signal_fence(std::memory_order_seq_cst);
+                        }
+                        continue;
+                    }
                     const auto instrument = slot.instrument_id.load(std::memory_order_relaxed);
                     out_env = slot.latest.load();
                     out_book = slot.book.load();
                     const auto s2 = slot.seq_lock.load(std::memory_order_seq_cst);
-                    if (instrument != instrument_id) return false;
-                    if (s1 == s2) return true;
+                    if (instrument != instrument_id) return SnapshotReadResult::NotFound;
+                    if (s1 == s2) return SnapshotReadResult::Found;
                 }
-                return false;
+                return SnapshotReadResult::Contended;
             }
         }
-        return false;
+        return SnapshotReadResult::NotFound;
     }
 
 private:
     static void update_book(OrderBookL2<DepthLevels>& book, const CanonicalEnvelope& env) noexcept {
+        if ((env.header.flags & kFlagSnapshot) != 0) book.clear();
         if (env.header.msg_type == MsgType::EquityL3) {
             book.apply_equity_l3(env.get_payload<EquityL3Payload>());
+        } else if (env.header.msg_type == MsgType::EquityL3Replace) {
+            book.apply_equity_replace(env.get_payload<EquityReplacePayload>());
         } else if (env.header.msg_type == MsgType::OptionQuote) {
             const auto q = env.get_payload<OptionQuotePayload>();
             book.apply_top_of_book(q.bid_price_ns, q.bid_size, q.ask_price_ns, q.ask_size);
@@ -563,7 +654,8 @@ public:
         return dist_ok;
     }
 
-    [[nodiscard]] const CanonicalEnvelope* snapshot(std::uint64_t instrument_id) const noexcept {
+    [[nodiscard]] std::optional<CanonicalEnvelope> snapshot(
+        std::uint64_t instrument_id) const noexcept {
         return lvc_.get(instrument_id);
     }
 
@@ -571,6 +663,11 @@ public:
                                           CanonicalEnvelope& out_env,
                                           OrderBookL2<DepthLevels>& out_book) const noexcept {
         return lvc_.try_read_snapshot(instrument_id, out_env, out_book);
+    }
+
+    bool import_book_snapshot(const CanonicalEnvelope& env,
+                              const OrderBookL2<DepthLevels>& book) noexcept {
+        return lvc_.restore_snapshot(env, book);
     }
 
     [[nodiscard]] std::uint64_t partition_seq() const noexcept { return partition_seq_; }

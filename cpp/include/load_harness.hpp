@@ -101,6 +101,9 @@ public:
             ++venue_seq;
 
             if (recovery_countdown > 0 && --recovery_countdown == 0) {
+                // The synthetic clock advances more slowly than a real feed. Expire
+                // any held gap before delivering its replay snapshot.
+                platform_.poll_pending_reorder(sim_ns + 1'000'000ULL);
                 env.header.instrument_id = pending_recovery_inst;
                 env.header.venue_seq = pending_recovery_seq;
                 platform_.on_recovery_reconciled(env, sim_ns + 15);
@@ -134,6 +137,7 @@ public:
 
 private:
     void drain_cycle(std::uint64_t now_ns, LoadRunReport& report) noexcept {
+        platform_.poll_pending_reorder(now_ns);
         for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
             report.m2m_events_received += platform_.poll_distribution(
                 p, now_ns, [](const md::hotpath::CanonicalEnvelope&) noexcept {});

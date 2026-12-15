@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -111,6 +112,15 @@ def main() -> int:
     runtime_src = repo_root / "cpp" / "src" / "md_runtime_main.cpp"
 
     lib_ver, contract_ver, wire_ver = parse_version_header(include_dir / "platform_version.hpp")
+    curl_config = subprocess.run(["curl-config", "--libs"], capture_output=True, text=True)
+    if curl_config.returncode != 0:
+        print(
+            "ERROR: libcurl development files are required "
+            "(curl-config --libs failed)",
+            file=sys.stderr,
+        )
+        return 1
+    curl_link_flags = shlex.split(curl_config.stdout)
     pkg_name = f"md_platform-{lib_ver}-contract-v{contract_ver}"
     stage_dir = args.out_dir / pkg_name
     if stage_dir.exists():
@@ -150,7 +160,15 @@ def main() -> int:
     # 2. Build md_runtime in Release mode and verify --version output
     runtime_bin = stage_dir / "bin" / "md_runtime"
     comp = subprocess.run(
-        [args.cxx, *FLAGS, f"-I{include_dir}", str(runtime_src), "-o", str(runtime_bin)],
+        [
+            args.cxx,
+            *FLAGS,
+            f"-I{include_dir}",
+            str(runtime_src),
+            *curl_link_flags,
+            "-o",
+            str(runtime_bin),
+        ],
         capture_output=True,
         text=True,
     )

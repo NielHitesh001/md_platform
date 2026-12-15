@@ -64,7 +64,9 @@ public:
         const auto edge_drops = alerts.edge_backpressure_drops.load(std::memory_order_relaxed);
         const bool saturated = (max_dist_fill >= 0.95) || (max_archive_fill >= 0.95);
         const bool degraded =
-            (fl_overloads > 0) || (edge_drops > 0) || (arch.upload_failures > 0) || saturated;
+            increased_since_last(fl_overloads, last_fast_lane_overloads_) ||
+            increased_since_last(edge_drops, last_edge_drops_) ||
+            increased_since_last(arch.upload_failures, last_archive_failures_) || saturated;
         return HealthStatus{
             .lifecycle = st,
             .live = (st != PlatformLifecycleState::Stopped),
@@ -124,8 +126,16 @@ public:
     }
 
 private:
+    [[nodiscard]] static bool increased_since_last(
+        std::uint64_t current, std::atomic<std::uint64_t>& previous) noexcept {
+        return current > previous.exchange(current, std::memory_order_relaxed);
+    }
+
     std::atomic<std::uint64_t> hot_symbol_threshold_;
     std::atomic<PlatformLifecycleState> lifecycle_;
+    mutable std::atomic<std::uint64_t> last_fast_lane_overloads_{0};
+    mutable std::atomic<std::uint64_t> last_edge_drops_{0};
+    mutable std::atomic<std::uint64_t> last_archive_failures_{0};
 };
 
 }  // namespace md::control

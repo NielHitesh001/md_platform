@@ -9,6 +9,7 @@ import polars as pl
 
 from marketdata.quality import (
     check_calendar_gaps,
+    check_canonical_events,
     check_duplicate_keys,
     check_ohlc_consistency,
     check_positive_prices_and_volume,
@@ -49,6 +50,21 @@ def test_duplicate_keys_triggered() -> None:
     assert len(issues) == 1
     assert issues[0].rule_name == "duplicate_security_date"
     assert issues[0].offending_key == "SEC_1|2024-01-02"
+
+
+def test_invalid_canonical_event_header_is_flagged() -> None:
+    events = pl.DataFrame(
+        {
+            "event_key": ["seg#0", "seg#1"],
+            "message_type": [1, 99],
+            "asset_class": [1, 1],
+            "flags": [1, 0],
+        }
+    )
+    issues = check_canonical_events(events)
+    assert len(issues) == 1
+    assert issues[0].table_name == "marketdata_events"
+    assert issues[0].offending_key == "seg#1"
 
 
 def test_ohlc_consistency_triggered() -> None:
@@ -96,6 +112,18 @@ def test_non_positive_prices_and_negative_volume_triggered() -> None:
     issues = check_positive_prices_and_volume(df)
     assert len(issues) == 2
     assert {i.rule_name for i in issues} == {"non_positive_price_or_negative_volume"}
+
+
+def test_non_finite_prices_and_volume_are_rejected() -> None:
+    df = _base_prices([
+        {"security_id": "NAN", "date": date(2024, 1, 2), "open": float("nan"),
+         "high": 11.0, "low": 9.0, "close": 10.0, "volume": 100.0},
+        {"security_id": "INF", "date": date(2024, 1, 2), "open": 10.0,
+         "high": float("inf"), "low": 9.0, "close": 10.0, "volume": 100.0},
+    ])
+    issues = check_positive_prices_and_volume(df)
+    assert len(issues) == 2
+    assert {issue.offending_key.split("|")[0] for issue in issues} == {"NAN", "INF"}
 
 
 def test_calendar_gaps_triggered() -> None:

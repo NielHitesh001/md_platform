@@ -16,17 +16,15 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <time.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace md::ingest {
 
 [[nodiscard]] inline std::uint64_t realtime_now_ns() noexcept {
     timespec ts{};
-    if (::clock_gettime(CLOCK_REALTIME, &ts) != 0) {
-        return 0;
-    }
+    if (::clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
     return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
            static_cast<std::uint64_t>(ts.tv_nsec);
 }
@@ -48,8 +46,11 @@ struct IngestStats {
     std::atomic<std::uint64_t> packets_dropped_os{0};
     std::atomic<std::uint64_t> parse_errors{0};
     std::atomic<std::uint64_t> heartbeats_received{0};
+    std::atomic<std::uint64_t> heartbeat_tail_gaps{0};
+    std::atomic<std::uint64_t> packets_filtered_source{0};
     std::atomic<std::uint64_t> end_of_session_received{0};
     std::atomic<std::uint64_t> recv_errors{0};
+    std::atomic<std::uint64_t> order_table_overflows{0};
 };
 
 // Cold/capture-boundary interface separating raw network/file I/O from the frozen hot path.
@@ -85,7 +86,8 @@ public:
     [[nodiscard]] bool bind_udp(const char* bind_ip,
                                 std::uint16_t port,
                                 const char* multicast_group = nullptr,
-                                int requested_rcvbuf_bytes = 0) noexcept {
+                                int requested_rcvbuf_bytes = 0,
+                                const char* allowed_source_ip = nullptr) noexcept {
         close_socket();
         clear_error();
         stop_requested_.store(false, std::memory_order_release);
@@ -96,11 +98,31 @@ public:
             return false;
         }
 
-        int reuse = 1;
-        if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
-            record_errno("setsockopt(SO_REUSEADDR) failed");
-            close_socket();
-            return false;
+#if defined(SO_TIMESTAMPNS)
+        int timestamp_enabled = 1;
+        if (::setsockopt(fd_, SOL_SOCKET, SO_TIMESTAMPNS, &timestamp_enabled,
+                         sizeof(timestamp_enabled)) < 0) {
+            std::fprintf(stderr,
+                         "[WARN] UdpDatagramSource: SO_TIMESTAMPNS unavailable: %s\n",
+                         std::strerror(errno));
+        }
+#elif defined(SO_TIMESTAMP)
+        int timestamp_enabled = 1;
+        if (::setsockopt(fd_, SOL_SOCKET, SO_TIMESTAMP, &timestamp_enabled,
+                         sizeof(timestamp_enabled)) < 0) {
+            std::fprintf(stderr,
+                         "[WARN] UdpDatagramSource: SO_TIMESTAMP unavailable: %s\n",
+                         std::strerror(errno));
+        }
+#endif
+
+        if (multicast_group != nullptr && multicast_group[0] != '\0') {
+            int reuse = 1;
+            if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
+                record_errno("setsockopt(SO_REUSEADDR) failed");
+                close_socket();
+                return false;
+            }
         }
 
         if (requested_rcvbuf_bytes > 0) {
@@ -132,22 +154,6 @@ public:
         if (::setsockopt(fd_, SOL_SOCKET, SO_RXQ_OVFL, &ovfl, sizeof(ovfl)) < 0) {
             std::fprintf(stderr,
                          "[WARN] UdpDatagramSource: setsockopt(SO_RXQ_OVFL) failed: %s\n",
-                         std::strerror(errno));
-        }
-#endif
-
-#ifdef SO_TIMESTAMPNS
-        int ts_en = 1;
-        if (::setsockopt(fd_, SOL_SOCKET, SO_TIMESTAMPNS, &ts_en, sizeof(ts_en)) < 0) {
-            std::fprintf(stderr,
-                         "[WARN] UdpDatagramSource: setsockopt(SO_TIMESTAMPNS) failed: %s\n",
-                         std::strerror(errno));
-        }
-#elif defined(SO_TIMESTAMP)
-        int ts_en = 1;
-        if (::setsockopt(fd_, SOL_SOCKET, SO_TIMESTAMP, &ts_en, sizeof(ts_en)) < 0) {
-            std::fprintf(stderr,
-                         "[WARN] UdpDatagramSource: setsockopt(SO_TIMESTAMP) failed: %s\n",
                          std::strerror(errno));
         }
 #endif
@@ -190,6 +196,15 @@ public:
                 return false;
             }
         }
+        allowed_source_enabled_ = false;
+        if (allowed_source_ip != nullptr && allowed_source_ip[0] != '\0') {
+            if (::inet_pton(AF_INET, allowed_source_ip, &allowed_source_addr_) != 1) {
+                record_error(EINVAL, "inet_pton(allowed_source_ip) failed: invalid IPv4 address");
+                close_socket();
+                return false;
+            }
+            allowed_source_enabled_ = true;
+        }
         return true;
     }
 
@@ -208,6 +223,9 @@ public:
     }
     [[nodiscard]] std::uint64_t os_packets_dropped() const noexcept { return os_packets_dropped_; }
     [[nodiscard]] std::uint64_t recv_error_count() const noexcept { return recv_error_count_; }
+    [[nodiscard]] std::uint64_t filtered_source_count() const noexcept {
+        return filtered_source_count_;
+    }
 
     [[nodiscard]] static constexpr bool os_drop_counter_supported() noexcept {
 #ifdef SO_RXQ_OVFL
@@ -270,6 +288,9 @@ public:
 
         alignas(cmsghdr) std::array<std::byte, 128> cbuf{};
         msghdr msg{};
+        sockaddr_in sender{};
+        msg.msg_name = &sender;
+        msg.msg_namelen = sizeof(sender);
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cbuf.data();
@@ -284,12 +305,14 @@ public:
             return false;
         }
         if (n == 0) return false;
+        if (allowed_source_enabled_ && sender.sin_addr.s_addr != allowed_source_addr_.s_addr) {
+            ++filtered_source_count_;
+            return false;
+        }
 
-        std::uint64_t ingest_ts_ns = 0;
-        bool have_kernel_ts = false;
+#ifdef SO_RXQ_OVFL
         for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
              cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-#ifdef SO_RXQ_OVFL
             if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_RXQ_OVFL &&
                 cmsg->cmsg_len >= CMSG_LEN(sizeof(std::uint32_t))) {
                 std::uint32_t total_ovfl = 0;
@@ -299,34 +322,40 @@ public:
                 }
                 last_os_ovfl_ = total_ovfl;
             }
-#endif
-#ifdef SCM_TIMESTAMPNS
-            if (!have_kernel_ts && cmsg->cmsg_level == SOL_SOCKET &&
-                cmsg->cmsg_type == SCM_TIMESTAMPNS &&
-                cmsg->cmsg_len >= CMSG_LEN(sizeof(timespec))) {
-                timespec ts{};
-                std::memcpy(&ts, CMSG_DATA(cmsg), sizeof(ts));
-                ingest_ts_ns = static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
-                               static_cast<std::uint64_t>(ts.tv_nsec);
-                have_kernel_ts = true;
-            }
-#endif
-#ifdef SCM_TIMESTAMP
-            if (!have_kernel_ts && cmsg->cmsg_level == SOL_SOCKET &&
-                cmsg->cmsg_type == SCM_TIMESTAMP &&
-                cmsg->cmsg_len >= CMSG_LEN(sizeof(timeval))) {
-                timeval tv{};
-                std::memcpy(&tv, CMSG_DATA(cmsg), sizeof(tv));
-                ingest_ts_ns = static_cast<std::uint64_t>(tv.tv_sec) * 1'000'000'000ULL +
-                               static_cast<std::uint64_t>(tv.tv_usec) * 1'000ULL;
-                have_kernel_ts = true;
-            }
-#endif
         }
-        if (!have_kernel_ts) {
-            ingest_ts_ns = realtime_now_ns();
-        }
+#endif
 
+        std::uint64_t ingest_ts_ns = 0;
+        for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+#if defined(SO_TIMESTAMPNS)
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_TIMESTAMPNS &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(timespec))) {
+                timespec timestamp{};
+                std::memcpy(&timestamp, CMSG_DATA(cmsg), sizeof(timestamp));
+                ingest_ts_ns = static_cast<std::uint64_t>(timestamp.tv_sec) * 1'000'000'000ULL +
+                               static_cast<std::uint64_t>(timestamp.tv_nsec);
+                break;
+            }
+#endif
+#if defined(SO_TIMESTAMP)
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_TIMESTAMP &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(timeval))) {
+                timeval timestamp{};
+                std::memcpy(&timestamp, CMSG_DATA(cmsg), sizeof(timestamp));
+                ingest_ts_ns = static_cast<std::uint64_t>(timestamp.tv_sec) * 1'000'000'000ULL +
+                               static_cast<std::uint64_t>(timestamp.tv_usec) * 1'000ULL;
+                break;
+            }
+#endif
+        }
+        if (ingest_ts_ns == 0) {
+            timespec realtime{};
+            if (::clock_gettime(CLOCK_REALTIME, &realtime) == 0) {
+                ingest_ts_ns = static_cast<std::uint64_t>(realtime.tv_sec) * 1'000'000'000ULL +
+                               static_cast<std::uint64_t>(realtime.tv_nsec);
+            }
+        }
         out_pkt = DatagramPacket{
             .data = buf,
             .size = static_cast<std::size_t>(n),
@@ -404,6 +433,9 @@ private:
     std::uint32_t last_os_ovfl_{0};
 #endif
     std::uint64_t recv_error_count_{0};
+    std::uint64_t filtered_source_count_{0};
+    in_addr allowed_source_addr_{};
+    bool allowed_source_enabled_{false};
 };
 
 // Configurable deterministic packet-loss, burst-loss, reorder, and duplication profile.
@@ -471,6 +503,11 @@ public:
         has_pending_dup_ = false;
         has_deferred_pkt_ = false;
         rng_ = DeterministicRng(loss_cfg_.seed);
+    }
+
+    void clear_packets() noexcept {
+        count_ = 0;
+        reset_cursor();
     }
 
     [[nodiscard]] bool poll_datagram(std::byte* buf,
@@ -722,6 +759,7 @@ public:
     std::size_t poll_moldudp64_batch(std::size_t max_datagrams,
                                      MoldAdapterT& mold_adapter,
                                      std::uint64_t now_ns) noexcept {
+        (void)now_ns;  // Reorder deadlines are advanced by the caller's separate poll path.
         std::size_t total_envelopes = 0;
         for (std::size_t i = 0; i < max_datagrams; ++i) {
             DatagramPacket pkt{};
@@ -740,12 +778,21 @@ public:
             }
             if (hdr.is_heartbeat()) {
                 ++stats_.heartbeats_received;
+                const auto expected_before = platform_.next_expected_feed_sequence();
+                platform_.on_feed_heartbeat(hdr.sequence);
+                if (hdr.sequence > expected_before) ++stats_.heartbeat_tail_gaps;
                 continue;
             }
             if (hdr.is_end_of_session()) {
                 ++stats_.end_of_session_received;
                 end_of_session_ = true;
                 continue;
+            }
+
+            if (!session_initialized_ || hdr.session != current_session_) {
+                current_session_ = hdr.session;
+                session_initialized_ = true;
+                platform_.reset_feed_session(hdr.sequence);
             }
 
             // Validate message framing boundaries for all `hdr.message_count` messages before decoding.
@@ -788,6 +835,10 @@ public:
             stats_.envelopes_forwarded += n;
             total_envelopes += n;
         }
+        if constexpr (requires { mold_adapter.order_table_overflows(); }) {
+            stats_.order_table_overflows.store(
+                mold_adapter.order_table_overflows(), std::memory_order_relaxed);
+        }
         return total_envelopes;
     }
 
@@ -802,7 +853,10 @@ public:
             if (!udp_source.wait_readable(poll_timeout_ms)) {
                 continue;
             }
-            const std::uint64_t now_ns = realtime_now_ns();
+            const auto now_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
             (void)poll_moldudp64_batch(batch_size, mold_adapter, now_ns);
             stats_.packets_dropped_os = udp_source.os_packets_dropped();
             stats_.recv_errors = udp_source.recv_error_count();
@@ -812,6 +866,7 @@ public:
     void sync_udp_stats(const UdpDatagramSource& udp_source) noexcept {
         stats_.packets_dropped_os = udp_source.os_packets_dropped();
         stats_.recv_errors = udp_source.recv_error_count();
+        stats_.packets_filtered_source = udp_source.filtered_source_count();
     }
 
     [[nodiscard]] bool end_of_session() const noexcept { return end_of_session_; }
@@ -827,6 +882,8 @@ private:
     std::array<std::byte, MaxDatagramBytes> rx_buf_{};
     IngestStats stats_{};
     bool end_of_session_{false};
+    bool session_initialized_{false};
+    std::array<char, 10> current_session_{};
 };
 
 }  // namespace md::ingest

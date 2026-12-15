@@ -18,7 +18,10 @@ struct Rts25AuditStats {
     std::uint64_t max_observed_skew_ns{0};
 };
 
-// Proof-of-concept MiFID II RTS 25 / CAT regulatory audit hook.
+// Non-compliance-grade proof-of-concept audit hook. The runtime currently
+// carries exchange and CLOCK_MONOTONIC timestamps without a verified PTP
+// mapping; clock_drift_violations/max_observed_skew_ns are diagnostic only and
+// must not be used to claim RTS 25 or CAT clock compliance.
 // Zero dynamic allocation, strictly off the real-time path.
 template <std::size_t MaxLedgerEntries = 1024>
 class Rts25ClockAuditHook final : public IRegulatoryAuditHook {
@@ -72,6 +75,7 @@ public:
     bool put_segment(std::uint64_t segment_id,
                      const std::byte* data,
                      std::size_t size_bytes) noexcept override {
+        if (!downstream_.put_segment(segment_id, data, size_bytes)) return false;
         if (data != nullptr && size_bytes >= sizeof(md::hotpath::CanonicalEnvelope)) {
             const auto* envs = reinterpret_cast<const md::hotpath::CanonicalEnvelope*>(data);
             const std::size_t count = size_bytes / sizeof(md::hotpath::CanonicalEnvelope);
@@ -86,7 +90,7 @@ public:
                 });
             }
         }
-        return downstream_.put_segment(segment_id, data, size_bytes);
+        return true;
     }
 
 private:

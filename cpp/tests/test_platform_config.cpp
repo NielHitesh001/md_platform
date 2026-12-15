@@ -126,8 +126,11 @@ void test_validation_rejects_invalid_configs() {
         PlatformConfig<4> bad;
         bad.archive_max_bytes_per_sec = 0;
         assert(bad.validate().error == ConfigError::InvalidRateLimit);
-        bad.archive_max_bytes_per_sec = 64;  // Smaller than sizeof(CanonicalEnvelope)
+        bad.archive_max_bytes_per_sec = 64 * sizeof(md::hotpath::CanonicalEnvelope) - 1;
         assert(bad.validate().error == ConfigError::DangerousRateLimit);
+        bad.archive_max_bytes_per_sec = 64 * sizeof(md::hotpath::CanonicalEnvelope);
+        bad.s3_config.bucket = {"test-bucket"};
+        assert(bad.validate().valid);
         bad.archive_max_bytes_per_sec = 10'000'000ULL;
         bad.archive_max_iops_per_sec = 20'000'000ULL;
         assert(bad.validate().error == ConfigError::DangerousRateLimit);
@@ -155,9 +158,25 @@ void test_validation_rejects_invalid_configs() {
         bad.s3_config.max_retries = 32;
         assert(bad.validate().error == ConfigError::InvalidS3Config);
     }
+    {
+        PlatformConfig<4> bad;
+        bad.force_exit_timeout_ms = 0;
+        assert(bad.validate().error == ConfigError::InvalidTimeout);
+        bad.force_exit_timeout_ms = static_cast<std::uint64_t>(INT64_MAX) + 1;
+        assert(bad.validate().error == ConfigError::InvalidTimeout);
+    }
+    {
+        std::array<char, 64> dst{};
+        assert(!detail::copy_cstr(dst, std::string(64, 'x')));
+        assert(dst.back() == '\0');
+        md::dist::EntitlementRule rule{};
+        assert(!detail::parse_entitlement_spec("1:2:3:1:4:200", rule));
+        assert(!detail::parse_entitlement_spec("1:2:3:1:200:3", rule));
+    }
 
     PlatformConfig<4> mismatch;
     mismatch.shared_partitions = 4;
+    mismatch.s3_config.bucket = {"test-bucket"};
     MockSink sink;
     MockReplay replay;
     MarketDataPlatform<2, 32, 32, 2, 1> platform(sink, replay);
@@ -168,6 +187,7 @@ void test_validation_rejects_invalid_configs() {
     assert(!res.message.empty());
 
     PlatformConfig<4> valid_cfg;
+    valid_cfg.s3_config.bucket = {"test-bucket"};
     FailingPinningPolicy fail_pin;
     const auto pin_res = deploy_startup_config(platform, valid_cfg, fail_pin);
     assert(!pin_res.valid);
@@ -251,7 +271,7 @@ partition.1.cpu = 2
     }
 }
 
-std::string http_get_local(std::uint16_t port, const char* path) {
+std::string http_get_local(std::uint16_t port, const char* path, const char* method = "GET") {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0);
     sockaddr_in addr{};
@@ -260,7 +280,8 @@ std::string http_get_local(std::uint16_t port, const char* path) {
     assert(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
     assert(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
 
-    const std::string req = std::string("GET ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    const std::string req = std::string(method) + " " + path +
+                            " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     assert(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
 
     std::string resp;
@@ -297,16 +318,19 @@ void test_runtime_http_server() {
     assert(rz.find("200 OK") != std::string::npos);
     assert(rz.find("\"ready\":true") != std::string::npos);
 
-    // Simulate unrecovered gap -> /readyz returns 503
+    // A replay gap is tracked but does not make readiness permanently fail when replay is unavailable.
     unrec_gaps.store(1, std::memory_order_release);
     const auto rz_gap = http_get_local(port, "/readyz");
-    assert(rz_gap.find("503 Service Unavailable") != std::string::npos);
-    assert(rz_gap.find("\"ready\":false") != std::string::npos);
+    assert(rz_gap.find("200 OK") != std::string::npos);
+    assert(rz_gap.find("\"ready\":true") != std::string::npos);
 
-    const auto mx = http_get_local(port, "/metrics");
+    const auto mx = http_get_local(port, "/metrics?format=prometheus");
     assert(mx.find("200 OK") != std::string::npos);
     assert(mx.find("md_platform_ingest_packets_received_total{venue_id=\"7\"} 42") != std::string::npos);
+    assert(mx.find("md_platform_order_table_overflows_total{venue_id=\"7\"} 0") != std::string::npos);
     assert(mx.find("md_platform_unrecovered_gaps{venue_id=\"7\"} 1.000000") != std::string::npos);
+    const auto post = http_get_local(port, "/healthz", "POST");
+    assert(post.find("405 Method Not Allowed") != std::string::npos);
 
     srv.stop();
 }

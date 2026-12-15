@@ -5,109 +5,11 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
-import signal
-import socket
+import shlex
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
-
-
-def free_port(sock_type: int) -> int:
-    with socket.socket(socket.AF_INET, sock_type) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def read_url(url: str) -> str:
-    with urllib.request.urlopen(url, timeout=2) as response:
-        return response.read().decode("utf-8")
-
-
-def run_thread_sanitized_runtime(binary: Path, root: Path) -> None:
-    metrics_port = free_port(socket.SOCK_STREAM)
-    feed_port = free_port(socket.SOCK_DGRAM)
-    proc = subprocess.Popen(
-        [
-            str(binary),
-            "--config",
-            str(root / "cpp" / "config" / "venue_equities.conf"),
-            "--metrics-port",
-            str(metrics_port),
-            "--feed-bind",
-            "127.0.0.1",
-            "--feed-port",
-            str(feed_port),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    try:
-        health_url = f"http://127.0.0.1:{metrics_port}/healthz"
-        deadline = time.monotonic() + 15
-        while True:
-            try:
-                read_url(health_url)
-                break
-            except (OSError, urllib.error.URLError):
-                if proc.poll() is not None:
-                    raise RuntimeError("TSan runtime exited before HTTP startup") from None
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("TSan runtime HTTP endpoint did not start") from None
-                time.sleep(0.05)
-
-        metrics_url = f"http://127.0.0.1:{metrics_port}/metrics"
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-            for seq in range(1, 151):
-                itch = bytearray(38)
-                itch[0:2] = (36).to_bytes(2, "big")
-                itch[2] = ord("A")
-                itch[3:5] = (77).to_bytes(2, "big")
-                itch[7:13] = seq.to_bytes(6, "big")
-                itch[13:21] = (10_000 + seq).to_bytes(8, "big")
-                itch[21] = ord("B")
-                itch[22:26] = (100).to_bytes(4, "big")
-                itch[34:38] = (1_500_000).to_bytes(4, "big")
-                mold = (
-                    b"NASDAQTEST"
-                    + seq.to_bytes(8, "big")
-                    + (1).to_bytes(2, "big")
-                    + itch
-                )
-                sender.sendto(mold, ("127.0.0.1", feed_port))
-                if seq % 10 == 0:
-                    read_url(metrics_url)
-
-        expected = re.compile(r"md_platform_ingest_packets_received_total\{[^}]+\} 150(?:\.0+)?$")
-        deadline = time.monotonic() + 5
-        while True:
-            metrics = read_url(metrics_url)
-            if any(expected.search(line) for line in metrics.splitlines()):
-                break
-            if time.monotonic() >= deadline:
-                raise TimeoutError("TSan runtime did not ingest the full UDP batch")
-            time.sleep(0.05)
-
-        proc.send_signal(signal.SIGTERM)
-        output, _ = proc.communicate(timeout=15)
-        if "WARNING: ThreadSanitizer" in output:
-            raise RuntimeError("ThreadSanitizer reported a runtime race")
-        if proc.returncode != 5 or "archival_flushed=false" not in output:
-            raise RuntimeError("Runtime did not report the unavailable archival transport failure")
-        if "tcp_exchange_replay=not-live" not in output:
-            raise RuntimeError(
-                "Runtime startup did not disclose that TCP exchange replay is not live"
-            )
-        print("[PASS thread] runtime UDP + concurrent HTTP metrics + explicit archival failure")
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.communicate()
 
 
 def main() -> int:
@@ -133,6 +35,10 @@ def main() -> int:
         "-fno-omit-frame-pointer",
         f"-fsanitize={args.sanitizer}",
     ]
+    curl_config = subprocess.run(["curl-config", "--libs"], capture_output=True, text=True)
+    if curl_config.returncode != 0:
+        raise RuntimeError("libcurl development files are required (curl-config --libs failed)")
+    curl_link_flags = shlex.split(curl_config.stdout)
 
     with tempfile.TemporaryDirectory(prefix=f"md_{args.sanitizer}_") as tmp:
         out_dir = Path(tmp)
@@ -150,13 +56,32 @@ def main() -> int:
                     ]
                 )
             compile_cmd = [args.cxx, *compile_flags, f"-I{include}", str(source), "-o", str(binary)]
+            if source == runtime:
+                compile_cmd = [
+                    args.cxx,
+                    *compile_flags,
+                    f"-I{include}",
+                    str(source),
+                    *curl_link_flags,
+                    "-o",
+                    str(binary),
+                ]
             subprocess.run(compile_cmd, check=True)
             if source == runtime:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(root / "cpp" / "tests" / "test_runtime_e2e.py"),
+                        "--binary",
+                        str(binary),
+                        "--sanitizer",
+                        args.sanitizer,
+                    ],
+                    check=True,
+                )
                 continue
             subprocess.run([str(binary)], check=True)
             print(f"[PASS {args.sanitizer}] {source.name}", flush=True)
-        if args.sanitizer == "thread":
-            run_thread_sanitized_runtime(out_dir / runtime.stem, root)
     return 0
 
 

@@ -21,11 +21,7 @@ def check_duplicate_keys(prices_df: pl.DataFrame) -> list[QualityIssue]:
     """Flag duplicate (security_id, date) keys."""
     if prices_df.is_empty():
         return []
-    dups = (
-        prices_df.group_by(["security_id", "date"])
-        .len()
-        .filter(pl.col("len") > 1)
-    )
+    dups = prices_df.group_by(["security_id", "date"]).len().filter(pl.col("len") > 1)
     return [
         QualityIssue(
             table_name="prices_daily",
@@ -70,6 +66,11 @@ def check_positive_prices_and_volume(prices_df: pl.DataFrame) -> list[QualityIss
         | (pl.col("low") <= 0)
         | (pl.col("close") <= 0)
         | (pl.col("volume") < 0)
+        | (~pl.col("open").is_finite())
+        | (~pl.col("high").is_finite())
+        | (~pl.col("low").is_finite())
+        | (~pl.col("close").is_finite())
+        | (~pl.col("volume").is_finite())
     )
     return [
         QualityIssue(
@@ -143,9 +144,9 @@ def check_unexplained_moves(
 
     adjusted = adjust_prices(prices_df, actions_df).sort(["security_id", "date"])
     with_ret = adjusted.with_columns(
-        pl.col("adj_close").shift(1).over("security_id").alias("_prev_adj_close")
+        pl.col("split_adj_close").shift(1).over("security_id").alias("_prev_adj_close")
     ).with_columns(
-        ((pl.col("adj_close") / pl.col("_prev_adj_close")) - 1.0).abs().alias("_abs_ret")
+        ((pl.col("split_adj_close") / pl.col("_prev_adj_close")) - 1.0).abs().alias("_abs_ret")
     )
 
     action_keys = set()
@@ -175,6 +176,60 @@ def check_unexplained_moves(
     return issues
 
 
+def check_canonical_events(events_df: pl.DataFrame) -> list[QualityIssue]:
+    """Flag canonical feed events with unsupported class, type, or flag bits."""
+    if events_df.is_empty():
+        return []
+    # Older callers and stored frames predate explicit endian metadata and
+    # always used the original little-endian format.
+    if "byte_order" not in events_df.columns:
+        events_df = events_df.with_columns(pl.lit(1, dtype=pl.UInt8).alias("byte_order"))
+    bad = events_df.filter(
+        (~pl.col("message_type").is_in([1, 2, 3, 4, 250, 251]))
+        | (~pl.col("asset_class").is_in([1, 2, 3, 255]))
+        | (pl.col("flags") > 31)
+        | (~pl.col("byte_order").is_in([1, 2]))
+    )
+    return [
+        QualityIssue(
+            table_name="marketdata_events",
+            rule_name="canonical_header_values",
+            offending_key=str(row["event_key"]),
+            reason=(
+                f"unsupported type={row['message_type']} asset_class={row['asset_class']} "
+                f"flags={row['flags']} byte_order={row['byte_order']}"
+            ),
+        )
+        for row in bad.iter_rows(named=True)
+    ]
+
+
+def check_aggregated_bars(bars_df: pl.DataFrame) -> list[QualityIssue]:
+    """Validate OHLCV, trade count, VWAP and session boundaries on generated bars."""
+    if bars_df.is_empty():
+        return []
+    bad = bars_df.filter(
+        (pl.col("open") <= 0)
+        | (pl.col("high") < pl.max_horizontal("open", "close"))
+        | (pl.col("low") > pl.min_horizontal("open", "close"))
+        | (pl.col("high") < pl.col("low"))
+        | (pl.col("volume") <= 0)
+        | (pl.col("trade_count") == 0)
+        | (pl.col("vwap") < pl.col("low"))
+        | (pl.col("vwap") > pl.col("high"))
+        | (pl.col("session_open") >= pl.col("session_close"))
+    )
+    return [
+        QualityIssue(
+            table_name="prices_daily_aggregated",
+            rule_name="ohlcv_vwap_session_consistency",
+            offending_key=f"{row['security_id']}|{row['date']}",
+            reason="bar values, VWAP, trade count, or market session are inconsistent",
+        )
+        for row in bad.iter_rows(named=True)
+    ]
+
+
 def run_quality_checks(
     store: MarketDataStore,
     *,
@@ -183,12 +238,12 @@ def run_quality_checks(
 ) -> list[QualityIssue]:
     """Run all price quality checks and optionally write failures to ``quality_log``."""
     target_prices = (
-        prices_df
-        if prices_df is not None
-        else store.query_pl("SELECT * FROM prices_daily")
+        prices_df if prices_df is not None else store.query_pl("SELECT * FROM prices_daily")
     )
     securities_df = store.query_pl("SELECT security_id, exchange FROM securities")
     actions_df = store.query_pl("SELECT * FROM corporate_actions")
+    events_df = store.query_pl("SELECT * FROM marketdata_events")
+    aggregated_df = store.query_pl("SELECT * FROM prices_daily_aggregated")
 
     issues: list[QualityIssue] = []
     issues.extend(check_duplicate_keys(target_prices))
@@ -208,6 +263,8 @@ def run_quality_checks(
             threshold=store.config.move_threshold,
         )
     )
+    issues.extend(check_canonical_events(events_df))
+    issues.extend(check_aggregated_bars(aggregated_df))
 
     if log_to_store and issues:
         store.log_quality_batch(issues_to_df(issues))

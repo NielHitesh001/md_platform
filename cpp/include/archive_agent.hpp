@@ -74,13 +74,16 @@ public:
                           std::uint64_t max_iops_per_sec) noexcept
         : ring_(ring),
           sink_(sink),
-          bw_limiter_(max_bytes_per_sec, max_bytes_per_sec),
+          bw_limiter_(max_bytes_per_sec,
+                      std::max<std::uint64_t>(max_bytes_per_sec,
+                                              MaxSegmentEvents * sizeof(md::hotpath::CanonicalEnvelope))),
           iops_limiter_(max_iops_per_sec, max_iops_per_sec) {}
 
     // Single poll iteration run on a dedicated low-priority background thread.
     void poll_once(std::uint64_t now_ns) noexcept {
         md::hotpath::CanonicalEnvelope env{};
         while (segment_count_ < MaxSegmentEvents && ring_.try_pop(env)) {
+            if (segment_count_ == 0) segment_started_ns_ = now_ns;
             segment_buf_[segment_count_++] = env;
             events_consumed_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -88,7 +91,8 @@ public:
         if (segment_count_ == 0) return;
 
         // Flush when segment is full (or caller triggers flush).
-        if (segment_count_ == MaxSegmentEvents) {
+        if (segment_count_ == MaxSegmentEvents ||
+            (now_ns >= segment_started_ns_ && now_ns - segment_started_ns_ >= kMaxBufferAgeNs)) {
             try_flush(now_ns);
         }
     }
@@ -112,6 +116,7 @@ public:
             segments_flushed_.fetch_add(1, std::memory_order_relaxed);
             bytes_uploaded_.fetch_add(raw_bytes, std::memory_order_relaxed);
             segment_count_ = 0;
+            segment_started_ns_ = 0;
             return true;
         }
         upload_failures_.fetch_add(1, std::memory_order_relaxed);
@@ -131,6 +136,7 @@ public:
     [[nodiscard]] std::size_t buffered_events() const noexcept { return segment_count_; }
 
 private:
+    static constexpr std::uint64_t kMaxBufferAgeNs = 1'000'000'000ULL;
     md::hotpath::SpscRingBuffer<md::hotpath::CanonicalEnvelope, RingCap>& ring_;
     IObjectSink& sink_;
     TokenBucketLimiter bw_limiter_;
@@ -138,6 +144,7 @@ private:
     std::array<md::hotpath::CanonicalEnvelope, MaxSegmentEvents> segment_buf_{};
     std::size_t segment_count_{0};
     std::uint64_t next_segment_id_{1};
+    std::uint64_t segment_started_ns_{0};
     std::atomic<std::uint64_t> events_consumed_{0};
     std::atomic<std::uint64_t> segments_flushed_{0};
     std::atomic<std::uint64_t> bytes_uploaded_{0};

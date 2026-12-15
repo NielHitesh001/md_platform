@@ -74,7 +74,28 @@ void test_numa_pinning_topology() {
 }
 
 void test_l2_l3_book_and_waitfree_snapshot() {
+    md::recovery::InstrumentRecoveryTracker<1> recovery;
+    recovery.mark_stale(1, 1, 2);
+    recovery.mark_stale(2, 3, 4);
+    assert(recovery.stale_table_overflows() == 1);
+
+    OrderBookL2<5> tob;
+    tob.apply_top_of_book(100'000, 10, 101'000, 20);
+    tob.apply_top_of_book(100'000, 0, 101'000, 0);
+    assert(tob.bid_levels == 0 && tob.ask_levels == 0);
+
     LatestValueCache<64, 5> cache;
+    LatestValueCache<64, 5> other_cache;
+    cache.upsert(make_l3(11, 1, 11'000, 1, 0, 0, 1'000));
+    other_cache.upsert(make_l3(22, 2, 22'000, 1, 0, 0, 2'000));
+    const auto first_instance = cache.get(11);
+    const auto second_instance = other_cache.get(22);
+    assert(first_instance && first_instance->header.instrument_id == 11);
+    assert(second_instance && second_instance->header.instrument_id == 22);
+    CanonicalEnvelope missing_env{};
+    OrderBookL2<5> missing_book{};
+    const auto contention = cache.read_snapshot(999, missing_env, missing_book);
+    assert((contention == LatestValueCache<64, 5>::SnapshotReadResult::NotFound));
 
     // Build 3 bid levels (100, 102, 101) and 2 ask levels (105, 104)
     cache.upsert(make_l3(10, 1, 100'000, 50, 0, 0, 1000));

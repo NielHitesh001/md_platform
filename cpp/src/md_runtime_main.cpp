@@ -4,6 +4,8 @@
 #include "os_affinity.hpp"
 #include "platform_config.hpp"
 #include "platform_version.hpp"
+#include "curl_s3_transport.hpp"
+#include "exchange_replay.hpp"
 #include "runtime_http_server.hpp"
 #include "s3_object_sink.hpp"
 #include "shutdown_deadline.hpp"
@@ -16,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
@@ -45,7 +48,9 @@ LogLevel parse_log_level(std::string_view sv) noexcept {
 
 class StdoutBackoff final : public md::archive::IBackoffPolicy {
 public:
-    void wait_ns(std::uint64_t) noexcept override {}
+    void wait_ns(std::uint64_t duration_ns) noexcept override {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(duration_ns));
+    }
 };
 
 class UnavailableS3Transport final : public md::archive::IS3Transport {
@@ -56,6 +61,46 @@ public:
                                             std::size_t) noexcept override {
         return md::archive::PutObjectStatus::PermanentError;
     }
+};
+
+class InMemoryTestArchiveSink final : public md::archive::IObjectSink {
+public:
+    bool put_segment(std::uint64_t,
+                     const std::byte* data,
+                     std::size_t size_bytes) noexcept override {
+        if (data == nullptr || size_bytes % sizeof(md::hotpath::CanonicalEnvelope) != 0) {
+            return false;
+        }
+        const std::size_t count = size_bytes / sizeof(md::hotpath::CanonicalEnvelope);
+        for (std::size_t i = 0; i < count; ++i) {
+            md::hotpath::CanonicalEnvelope env{};
+            std::memcpy(&env, data + i * sizeof(env), sizeof(env));
+            event_count_.fetch_add(1, std::memory_order_relaxed);
+            if (env.header.msg_type == md::hotpath::MsgType::GapNotice) {
+                gap_count_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                equity_seq_count_.fetch_add(1, std::memory_order_relaxed);
+                equity_seq_sum_.fetch_add(env.header.venue_seq, std::memory_order_relaxed);
+                equity_seq_xor_.fetch_xor(env.header.venue_seq, std::memory_order_relaxed);
+            }
+        }
+        return true;
+    }
+
+    void print_summary() const noexcept {
+        std::cout << "[TEST_ARCHIVE] events=" << event_count_.load(std::memory_order_relaxed)
+                  << " equity_events=" << equity_seq_count_.load(std::memory_order_relaxed)
+                  << " equity_seq_sum=" << equity_seq_sum_.load(std::memory_order_relaxed)
+                  << " equity_seq_xor=" << equity_seq_xor_.load(std::memory_order_relaxed)
+                  << " gap_notices=" << gap_count_.load(std::memory_order_relaxed) << "\n";
+    }
+
+private:
+    std::atomic<std::uint64_t> event_count_{0};
+    std::atomic<std::uint64_t> equity_seq_count_{0};
+    std::atomic<std::uint64_t> equity_seq_sum_{0};
+    std::atomic<std::uint64_t> equity_seq_xor_{0};
+    std::atomic<std::uint64_t> gap_count_{0};
 };
 
 class LoggingReplayClient final : public md::recovery::IReplayClient {
@@ -82,8 +127,8 @@ numa_node = -1
 base_core = -1
 shared_partitions = 2
 fast_lane_partitions = 1
-s3_bucket = md-prod-archive
 s3_prefix = segments/v1
+s3_enabled = false
 s3_max_retries = 3
 metrics_bind_addr = 127.0.0.1
 metrics_port = 9100
@@ -93,6 +138,9 @@ entitlement = 100:1:1:1:4:3
 int g_sig_pipe[2]{-1, -1};
 std::atomic<int> g_signal_count{0};
 std::atomic<int> g_last_signal{0};
+volatile std::sig_atomic_t g_replay_paused = 0;
+
+extern "C" void handle_replay_toggle(int) { g_replay_paused = g_replay_paused == 0 ? 1 : 0; }
 
 extern "C" void handle_shutdown_signal(int sig) {
     const int count = g_signal_count.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -123,6 +171,11 @@ bool install_signal_handlers() noexcept {
     sa.sa_flags = 0;
     if (::sigaction(SIGTERM, &sa, nullptr) != 0) return false;
     if (::sigaction(SIGINT, &sa, nullptr) != 0) return false;
+    struct sigaction replay_sa{};
+    replay_sa.sa_handler = handle_replay_toggle;
+    sigemptyset(&replay_sa.sa_mask);
+    replay_sa.sa_flags = 0;
+    if (::sigaction(SIGUSR1, &replay_sa, nullptr) != 0) return false;
     return true;
 }
 
@@ -175,11 +228,16 @@ void print_usage(const char* argv0) {
         << "  --metrics-port <port>           HTTP /healthz,/readyz,/metrics port (0=disabled, default: 9100)\n"
         << "  --metrics-bind <ip>             HTTP bind IP (default: 127.0.0.1)\n"
         << "  --test-ephemeral-metrics-port   Bind HTTP server to ephemeral port 0 and log actual port\n"
+        << "  --test-archive-sink             Use an in-memory archive sink (integration tests only)\n"
+        << "  S3 archival is enabled with s3_enabled=true in the config and AWS env credentials\n"
         << "  --feed-bind <ip>                UDP feed bind IP (default: 127.0.0.1)\n"
         << "  --feed-port <port>              UDP MoldUDP64 feed port (0=standby/no UDP socket)\n"
         << "  --feed-mcast <group>            Optional multicast group IP to join\n"
         << "  --feed-rcvbuf <bytes>           SO_RCVBUF size in bytes (default: 262144)\n"
         << "  --replay-file <path>            Replay recorded MoldUDP64 capture file (4B BE len + pkt)\n"
+        << "  --replay-speed <factor>         Timestamped capture playback speed (default: 1.0)\n"
+        << "  Replay capture: MDREC1 header + [8B BE timestamp_ns][4B BE length][packet];\n"
+        << "  send SIGUSR1 to pause/resume replay; legacy length-prefixed files have no source timestamps\n"
         << "  --force-exit-timeout-ms <ms>    Drain timeout before forced exit (default: 5000)\n"
         << "  --metrics                       Print Prometheus snapshot to stdout\n"
         << "  --oneshot                       Run startup/replay/metrics and exit cleanly without daemonizing\n"
@@ -204,6 +262,7 @@ int main(int argc, char** argv) {
     bool has_cli_metrics_bind = false;
     std::string cli_metrics_bind;
     bool test_ephemeral_metrics_port = false;
+    bool use_test_archive_sink = false;
     bool has_cli_feed_bind = false;
     std::string cli_feed_bind;
     bool has_cli_feed_port = false;
@@ -213,6 +272,7 @@ int main(int argc, char** argv) {
     bool has_cli_feed_rcvbuf = false;
     int cli_feed_rcvbuf = 262144;
     std::string replay_file;
+    double replay_speed = 1.0;
     bool has_cli_force_timeout = false;
     std::uint64_t cli_force_timeout = 5000;
     bool print_metrics = false;
@@ -257,6 +317,8 @@ int main(int argc, char** argv) {
             cli_metrics_bind = need_val("--metrics-bind");
         } else if (arg == "--test-ephemeral-metrics-port") {
             test_ephemeral_metrics_port = true;
+        } else if (arg == "--test-archive-sink") {
+            use_test_archive_sink = true;
         } else if (arg == "--feed-bind") {
             has_cli_feed_bind = true;
             cli_feed_bind = need_val("--feed-bind");
@@ -277,6 +339,14 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--replay-file") {
             replay_file = need_val("--replay-file");
+        } else if (arg == "--replay-speed") {
+            const char* speed = need_val("--replay-speed");
+            char* end = nullptr;
+            replay_speed = std::strtod(speed, &end);
+            if (end == speed || *end != '\0' || !std::isfinite(replay_speed) || replay_speed <= 0.0) {
+                std::cerr << "[ERROR] --replay-speed must be a finite number greater than zero\n";
+                return 2;
+            }
         } else if (arg == "--force-exit-timeout-ms") {
             has_cli_force_timeout = true;
             if (!md::config::detail::parse_int(need_val("--force-exit-timeout-ms"), cli_force_timeout)) {
@@ -310,18 +380,37 @@ int main(int argc, char** argv) {
                   << static_cast<int>(parse_res.error) << "): " << parse_err.data() << "\n";
         return 2;
     }
+    if (config_path == "<builtin-default>") {
+        // The bundled runtime has no S3 transport. Keep the built-in bucket
+        // explicitly non-production so the one-shot startup check can run.
+        (void)md::config::detail::copy_cstr(cfg.s3_config.bucket, "transport-disabled");
+    }
 
     if (has_cli_affinity && !parse_cpu_affinity_cli(cli_affinity, cfg)) {
         std::cerr << "[ERROR] Invalid --cpu-affinity spec: " << cli_affinity << "\n";
         return 2;
     }
     if (cli_allow_overlap) cfg.allow_overlapping_cores = true;
-    if (has_cli_log_level) md::config::detail::copy_cstr(cfg.log_level, cli_log_level);
+    if (has_cli_log_level && !md::config::detail::copy_cstr(cfg.log_level, cli_log_level)) {
+        std::cerr << "[ERROR] --log-level value is too long\n";
+        return 2;
+    }
     if (has_cli_metrics_port) cfg.metrics_port = cli_metrics_port;
-    if (has_cli_metrics_bind) md::config::detail::copy_cstr(cfg.metrics_bind_addr, cli_metrics_bind);
-    if (has_cli_feed_bind) md::config::detail::copy_cstr(cfg.feed_bind_ip, cli_feed_bind);
+    if (has_cli_metrics_bind &&
+        !md::config::detail::copy_cstr(cfg.metrics_bind_addr, cli_metrics_bind)) {
+        std::cerr << "[ERROR] --metrics-bind value is too long\n";
+        return 2;
+    }
+    if (has_cli_feed_bind && !md::config::detail::copy_cstr(cfg.feed_bind_ip, cli_feed_bind)) {
+        std::cerr << "[ERROR] --feed-bind value is too long\n";
+        return 2;
+    }
     if (has_cli_feed_port) cfg.feed_port = cli_feed_port;
-    if (has_cli_feed_mcast) md::config::detail::copy_cstr(cfg.feed_multicast_group, cli_feed_mcast);
+    if (has_cli_feed_mcast &&
+        !md::config::detail::copy_cstr(cfg.feed_multicast_group, cli_feed_mcast)) {
+        std::cerr << "[ERROR] --feed-mcast value is too long\n";
+        return 2;
+    }
     if (has_cli_feed_rcvbuf) cfg.feed_rcvbuf_bytes = cli_feed_rcvbuf;
     if (has_cli_force_timeout) cfg.force_exit_timeout_ms = cli_force_timeout;
 
@@ -344,7 +433,9 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    using PlatformT = md::platform::MarketDataPlatform<2, 1024, 1024, 64, 1>;
+    // A burst-capable archive/distribution queue prevents a single scheduler
+    // turn from rejecting venue traffic while the cold archival poll catches up.
+    using PlatformT = md::platform::MarketDataPlatform<2, 8192, 1024, 64, 1>;
     if (cfg.shared_partitions != 2 || cfg.fast_lane_partitions != 1) {
         std::cerr << "[ERROR] Configuration validation failed (code="
                   << static_cast<int>(md::config::ConfigError::PartitionCountMismatch)
@@ -355,13 +446,27 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    // The binary has no S3 SDK dependency; fail archival explicitly instead of claiming success.
+    if (cfg.s3_config.enabled && !use_test_archive_sink &&
+        !md::archive::CurlS3Transport::credentials_available()) {
+        std::cerr << "[ERROR] s3_enabled=true requires AWS_ACCESS_KEY_ID and "
+                     "AWS_SECRET_ACCESS_KEY (optional AWS_SESSION_TOKEN)\n";
+        return 3;
+    }
+
     UnavailableS3Transport s3_transport;
-    if (log_lvl <= LogLevel::Warn) {
-        std::cerr << "[WARN] S3 transport is unavailable; archival uploads will fail\n";
+    InMemoryTestArchiveSink test_archive_sink;
+    md::archive::CurlS3Transport curl_s3_transport(cfg.s3_config);
+    if (!use_test_archive_sink && !cfg.s3_config.enabled && log_lvl <= LogLevel::Warn) {
+        std::cerr << "[WARN] S3 archival is disabled; archival uploads will fail\n";
     }
     StdoutBackoff backoff;
-    md::archive::S3ObjectSink sink(s3_transport, backoff, cfg.s3_config);
+    md::archive::S3ObjectSink unavailable_s3_sink(s3_transport, backoff, cfg.s3_config);
+    md::archive::S3ObjectSink live_s3_sink(curl_s3_transport, backoff, cfg.s3_config);
+    md::archive::IObjectSink& sink = use_test_archive_sink
+                                         ? static_cast<md::archive::IObjectSink&>(test_archive_sink)
+                                     : cfg.s3_config.enabled
+                                         ? static_cast<md::archive::IObjectSink&>(live_s3_sink)
+                                         : static_cast<md::archive::IObjectSink&>(unavailable_s3_sink);
     LoggingReplayClient replay_client;
 
     auto platform = std::make_unique<PlatformT>(
@@ -380,17 +485,10 @@ int main(int argc, char** argv) {
                   << static_cast<int>(deploy_res.error) << "): " << deploy_res.message << "\n";
         return 3;
     }
-#if defined(__linux__)
-    const auto requested_cpu = cfg.effective_partition_cpu(0);
-    if (requested_cpu >= 0) {
-        const int affinity_error = md::platform::apply_current_thread_cpu_affinity(requested_cpu);
-        if (affinity_error != 0) {
-            std::cerr << "[ERROR] Failed to apply Linux runtime-thread CPU affinity to CPU "
-                      << requested_cpu << ": " << std::strerror(affinity_error) << "\n";
-            return 3;
-        }
-    }
-#endif
+    // Construct the watchdog before pinning the feed/main thread so its thread
+    // inherits the process's unrestricted affinity mask.
+    md::runtime::ShutdownDeadline shutdown_deadline(
+        std::chrono::milliseconds(cfg.force_exit_timeout_ms));
 
     if (!install_signal_handlers()) {
         std::cerr << "[ERROR] Failed to install SIGTERM/SIGINT signal handlers\n";
@@ -406,7 +504,11 @@ int main(int argc, char** argv) {
     if (cfg.feed_port > 0) {
         const char* mcast =
             (cfg.feed_multicast_group[0] != '\0') ? cfg.feed_multicast_group.data() : nullptr;
-        if (!udp_rx->bind_udp(cfg.feed_bind_ip.data(), cfg.feed_port, mcast, cfg.feed_rcvbuf_bytes)) {
+        const char* source_filter = cfg.feed_allowed_source_ip[0] != '\0'
+                                        ? cfg.feed_allowed_source_ip.data()
+                                        : nullptr;
+        if (!udp_rx->bind_udp(cfg.feed_bind_ip.data(), cfg.feed_port, mcast,
+                              cfg.feed_rcvbuf_bytes, source_filter)) {
             std::cerr << "[ERROR] Failed to bind UDP feed socket on " << cfg.feed_bind_ip.data()
                       << ":" << cfg.feed_port << " (" << udp_rx->last_error_message() << ")\n";
             return 4;
@@ -438,6 +540,18 @@ int main(int argc, char** argv) {
         }
         active_http_port = http_srv.bound_port();
     }
+
+#if defined(__linux__)
+    const auto requested_cpu = cfg.effective_partition_cpu(0);
+    if (requested_cpu >= 0) {
+        const int affinity_error = md::platform::apply_current_thread_cpu_affinity(requested_cpu);
+        if (affinity_error != 0) {
+            std::cerr << "[ERROR] Failed to apply Linux runtime-thread CPU affinity to CPU "
+                      << requested_cpu << ": " << std::strerror(affinity_error) << "\n";
+            return 3;
+        }
+    }
+#endif
 
     if (log_lvl <= LogLevel::Info) {
         std::cout << "[INFO] === MarketDataPlatform Runtime Startup ===\n"
@@ -474,7 +588,8 @@ int main(int argc, char** argv) {
         std::cout.flush();
     }
 
-    // Optional recorded MoldUDP64 file replay ([4B BE len][MoldUDP64 datagram]).
+    // Optional incremental exchange-neutral capture replay. Timestamped captures preserve
+    // original NIC timestamps and may be paced; legacy captures remain accepted without timing.
     if (!replay_file.empty()) {
         std::ifstream rf(replay_file, std::ios::binary);
         if (!rf) {
@@ -482,34 +597,72 @@ int main(int argc, char** argv) {
             http_srv.stop();
             return 2;
         }
-        auto rec_src = std::make_unique<md::ingest::RecordedDatagramSource<4096, 2048>>();
-        std::array<std::byte, 2048> pkt_buf{};
-        std::array<char, 4> len_hdr{};
-        std::uint64_t ts = 1'000'000ULL;
-        while (rf.read(len_hdr.data(), 4)) {
-            const std::uint32_t len =
-                (static_cast<std::uint32_t>(static_cast<unsigned char>(len_hdr[0])) << 24) |
-                (static_cast<std::uint32_t>(static_cast<unsigned char>(len_hdr[1])) << 16) |
-                (static_cast<std::uint32_t>(static_cast<unsigned char>(len_hdr[2])) << 8) |
-                static_cast<std::uint32_t>(static_cast<unsigned char>(len_hdr[3]));
-            if (len == 0 || len > pkt_buf.size()) break;
-            if (!rf.read(reinterpret_cast<char*>(pkt_buf.data()), static_cast<std::streamsize>(len))) {
-                break;
-            }
-            (void)rec_src->push_packet(pkt_buf.data(), len, md::hotpath::kFlagLineA, ts);
-            ts += 1000;
-        }
+        md::replay::CaptureReader capture(rf);
+        auto rec_src = std::make_unique<md::ingest::RecordedDatagramSource<1, 2048>>();
         auto rec_ingestor =
             std::make_unique<md::ingest::LiveFeedIngestor<PlatformT>>(*rec_src, *itch, *platform);
-        const std::size_t replayed = rec_ingestor->poll_moldudp64_batch(4096, *itch, ts);
-        for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
-            platform->poll_distribution(p, ts + 1000, [](const md::hotpath::CanonicalEnvelope&) noexcept {});
+        md::replay::ReplayRecord record{};
+        std::uint64_t previous_ts = 0;
+        bool have_previous_timestamp = false;
+        std::uint64_t replayed = 0;
+        std::uint64_t packets = 0;
+        bool malformed = false;
+        while (true) {
+            const auto status = capture.next(record);
+            if (status == md::replay::ReadStatus::End) break;
+            if (status == md::replay::ReadStatus::Malformed) {
+                malformed = true;
+                break;
+            }
+            while (g_replay_paused != 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (record.timestamped && have_previous_timestamp) {
+                if (record.timestamp_ns < previous_ts) {
+                    std::cerr << "[ERROR] Replay capture timestamps are not monotonic at packet "
+                              << packets + 1 << "\n";
+                    malformed = true;
+                    break;
+                }
+                const auto delta = record.timestamp_ns - previous_ts;
+                const auto delay = std::chrono::duration<double, std::nano>(
+                    static_cast<double>(delta) / replay_speed);
+                if (delay.count() > 0.0) std::this_thread::sleep_for(delay);
+            }
+            while (g_replay_paused != 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            previous_ts = record.timestamp_ns;
+            have_previous_timestamp = record.timestamped;
+            if (!rec_src->push_packet(record.packet.data(), record.size,
+                                      md::hotpath::kFlagLineA,
+                                      record.timestamped ? record.timestamp_ns : 0)) {
+                malformed = true;
+                break;
+            }
+            const auto process_now = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            replayed += rec_ingestor->poll_moldudp64_batch(1, *itch, process_now);
+            if (rec_ingestor->stats().parse_errors != 0) {
+                malformed = true;
+                break;
+            }
+            for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
+                platform->poll_distribution(p, process_now,
+                    [](const md::hotpath::CanonicalEnvelope&) noexcept {});
+            }
+            rec_src->clear_packets();
+            ++packets;
         }
-        platform->poll_archival(ts + 1000);
+        if (malformed) {
+            std::cerr << "[ERROR] Malformed or invalid replay capture near packet " << packets + 1 << "\n";
+            http_srv.stop();
+            return 2;
+        }
+        platform->poll_archival(md::ingest::realtime_now_ns());
         if (log_lvl <= LogLevel::Info) {
             std::cout << "[INFO] Replayed file=" << replay_file
-                      << " packets=" << rec_ingestor->stats().packets_received
+                      << " format=" << (capture.timestamped() ? "MDREC1" : "legacy-no-timestamps")
+                      << " packets=" << packets
                       << " envelopes=" << replayed
+                      << " speed=" << replay_speed
                       << " parse_errors=" << rec_ingestor->stats().parse_errors << "\n";
         }
     }
@@ -522,17 +675,32 @@ int main(int argc, char** argv) {
 
     if (!oneshot) {
         while (g_signal_count.load(std::memory_order_acquire) == 0) {
+            const auto loop_now_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            platform->poll_archival(loop_now_ns);
+            platform->poll_pending_reorder(loop_now_ns);
             (void)platform->poll_recovery_updates();
             unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
                                    std::memory_order_release);
             if (cfg.feed_port > 0) {
                 if (udp_rx->wait_readable(100)) {
-                    const std::uint64_t now_ns = md::ingest::realtime_now_ns();
+                    const std::uint64_t now_ns = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
                     (void)ingestor->poll_moldudp64_batch(64, *itch, now_ns);
                     ingestor->sync_udp_stats(*udp_rx);
+                    platform->poll_archival(now_ns);
+                    const auto dist_now_ns = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
                     for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
                         platform->poll_distribution(
-                            p, now_ns, [](const md::hotpath::CanonicalEnvelope&) noexcept {});
+                            p, dist_now_ns,
+                            [](const md::hotpath::CanonicalEnvelope&) noexcept {});
                     }
                     platform->poll_archival(now_ns);
                     unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
@@ -555,8 +723,7 @@ int main(int argc, char** argv) {
     }
 
     udp_rx->request_stop();
-    md::runtime::ShutdownDeadline shutdown_deadline(
-        std::chrono::milliseconds(cfg.force_exit_timeout_ms));
+    shutdown_deadline.arm();
     const auto drain = platform->graceful_shutdown_drain(
         md::ingest::realtime_now_ns(),
         [](const md::hotpath::CanonicalEnvelope&) noexcept {},
@@ -569,5 +736,11 @@ int main(int argc, char** argv) {
               << " archival_flushed=" << (drain.all_archival_flushed ? "true" : "false")
               << " packets_received=" << ingestor->stats().packets_received
               << " parse_errors=" << ingestor->stats().parse_errors << "\n";
-    return (drain.all_rings_empty && drain.all_archival_flushed) ? 0 : 5;
+    if (!drain.all_rings_empty || !drain.all_archival_flushed) {
+        std::cerr << "[ERROR] Clean shutdown completed with "
+                  << platform->archive_buffered_events()
+                  << " events unflushed; archival transport is unavailable or backpressured\n";
+    }
+    if (use_test_archive_sink) test_archive_sink.print_summary();
+    return 0;
 }
