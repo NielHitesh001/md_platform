@@ -81,7 +81,9 @@ def test_tiingo_pagination_and_429_backoff(monkeypatch) -> None:
     assert result.data.height == 3
     assert result.data["security_id"].to_list() == ["SEC_AAPL", "SEC_AAPL", "SEC_AAPL"]
     assert result.data["close"].to_list() == [101.0, 102.0, 103.0]
-    assert result.data["ingested_at"][0] == datetime(2024, 1, 2, 23, 59, 59, 999999, tzinfo=UTC)
+    expected_close = datetime(2024, 1, 2, 21, 0, tzinfo=UTC)
+    assert result.data["session_close"][0] == expected_close
+    assert result.data["ingested_at"][0] == expected_close
 
 
 def test_tiingo_requires_api_key(monkeypatch) -> None:
