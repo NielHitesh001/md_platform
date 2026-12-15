@@ -6,9 +6,9 @@
 - ~~Exchange-specific daily close timestamps.~~ CSV/Tiingo ingestion derives nullable `session_close` values from exchange calendars; point-in-time queries apply close and ingestion-time filters.
 - ~~Automated securities-master resolution.~~ Added current SEC ticker/exchange/CIK lookup; FIGI/ISIN mapping and historical listing dates are outside this source.
 - ~~Implement a real S3-compatible transport.~~ libcurl SigV4 transport and Moto tests pass; a remote AWS or compatible bucket still needs credentials.
-- ~~Per-partition runtime worker threads.~~ Bounded worker queues, configured Linux CPU affinity, migration barriers, and queue-pressure metrics are implemented; hosted Linux sanitizer/affinity checks are pending for this revision.
+- ~~Per-partition runtime worker threads.~~ Bounded worker queues, configured Linux CPU affinity, migration barriers, and queue-pressure metrics are implemented; Linux regression, affinity, allocator, ASan, UBSan, TSan, and clang-tidy checks passed on commit `31685ae`.
 - ~~Live MoldUDP64 replay/recovery implementation.~~ Runtime sends UDP re-requests, ingests retransmission datagrams from the same socket, and merges packets before ITCH decoding. The 1,000-message loopback loss test recovered all sequences; a production Nasdaq endpoint/session is not configured.
-- Validate FRED initial-release timestamps against provider vintages. FRED's date-only initial-release semantics still need provider-data comparison; no key is available to the process.
+- Validate FRED initial-release timestamps against provider vintages. Official docs confirm `output_type=4` returns initial-release observations with date-only vintages; UTC end-of-day is conservative, but live ALFRED/provider comparison needs `FRED_API_KEY`, which is not configured here.
 - Verify SEC acceptance timestamps against original filing headers and run live ingestion; `SEC_USER_AGENT` is not configured.
 - Verify S3 against AWS or a remote compatible store; no dedicated test bucket or credentials are configured.
 - ~~Decide whether to rewrite exposed paths in Git history.~~ Leave the scrubbed shared history unchanged; it contains local path context but no credentials, and rewriting would invalidate refs without retracting public copies.

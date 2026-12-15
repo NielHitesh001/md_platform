@@ -2,8 +2,7 @@
 
 ## Active
 
-- [ ] **Hosted Linux verification for this revision** - rerun affinity, TSan, clang-tidy, and allocator coverage after the partition-worker and replay changes.
-- [ ] **Validate FRED initial-release vintages** - compare adapter dates against ALFRED/provider data.
+- [ ] **Validate live FRED initial-release vintages** - compare adapter dates against ALFRED/provider data; documentation confirms `output_type=4` returns initial-release observations with date-only realtime vintages.
 - [ ] **Audit SEC acceptance timestamps** - compare submissions API values against original filing headers before relying on them as exact point-in-time instants.
 - [ ] **Verify remote S3 transport** - run against a dedicated non-production bucket.
 - [ ] **Validate live Nasdaq replay** - configure an authorized session/re-request endpoint and verify real venue recovery.
@@ -22,6 +21,7 @@
 - [x] ~~DuckDB/Parquet partition compaction~~ (2026-12-15)
 - [x] ~~Exchange-specific close timestamps~~ (2026-12-15)
 - [x] ~~Local SigV4 S3 transport verification against Moto~~ (2026-12-15)
-- [x] ~~Per-partition worker implementation and local migration regression~~ (2026-12-16; hosted Linux checks pending)
+- [x] ~~Per-partition worker implementation and local migration regression~~ (2026-12-16)
+- [x] ~~Hosted Linux verification for partition workers and replay~~ (2026-12-16; GCC 13 strict build, regression/affinity/allocator suite, ASan, UBSan, TSan, clang-tidy, pytest, Ruff, and ShellCheck; [run 49621855308](https://github.com/NielHitesh001/md_platform/actions/runs/49621855308))
 - [x] ~~Closed-loop MoldUDP64 recovery with local UDP replay server~~ (2026-12-16; production venue check pending)
 - [x] ~~Decision to leave scrubbed local paths in shared Git history~~ (2026-12-15)

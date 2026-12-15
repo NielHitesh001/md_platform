@@ -14,11 +14,15 @@ all 1,000 sequences across 9 simulated drops; the worker migration regression
 also passed locally. Runtime endpoint keys are replay_server_ip, replay_port,
 and replay_session.
 
-Hosted Linux affinity, TSan, clang-tidy, and allocator checks passed on the
-previous revision. They must be rerun against these latest worker/replay
-changes before closing the CI item. A production Nasdaq session/re-request
-endpoint, remote S3 test bucket, SEC_USER_AGENT, and FRED provider key are not
-configured in this workspace.
+Hosted Linux validation passed on commit `31685ae`: GCC 13 strict build, all
+C++ regressions including affinity and allocator coverage, ASan, UBSan, TSan,
+clang-tidy, Python pytest, Ruff, and ShellCheck. The run is
+[49621855308](https://github.com/NielHitesh001/md_platform/actions/runs/49621855308).
+FRED documentation confirms `output_type=4` is initial-release-only and returns
+date-based vintages; `_vintage_end_of_day` uses UTC end-of-day as a conservative
+point-in-time boundary, not an exact publication instant. Live provider-vintage
+comparison still needs `FRED_API_KEY`. A production Nasdaq session/re-request
+endpoint, remote S3 test bucket, and SEC_USER_AGENT are also not configured.
 
 The current work is on the pushed temporary branch
 codex/pending-market-data-ci, based on a checkout that is 11 commits behind
@@ -167,4 +171,4 @@ This report records implementation state and verification boundaries. It does no
 
 ## Remaining production work
 
-Remaining work includes hosted Linux CI on the current revision, provider-vintage and SEC timestamp validation, remote S3 verification, and production venue replay qualification. The platform is not production-qualified.
+Remaining work includes live FRED provider-vintage comparison, SEC acceptance-time audit and live-ingestion validation, remote S3 verification, and production venue replay qualification. The platform is not production-qualified.
