@@ -126,7 +126,7 @@ def test_fred_adapter_release_timestamps_and_missing_value_logged(monkeypatch) -
         if request.url.path.endswith("/series/release"):
             return httpx.Response(200, json={"releases": []})
         assert request.url.path.endswith("/series/observations")
-        assert request.url.params.get("output_type") == "4"
+        assert request.url.params.get("output_type") == "1"
         return httpx.Response(
             200,
             json={
@@ -156,13 +156,13 @@ def test_fred_requires_api_key(monkeypatch) -> None:
         adapter.fetch(["CPIAUCSL"])
 
 
-def test_fred_requests_initial_release_vintage(monkeypatch) -> None:
+def test_fred_requests_real_time_period_vintages(monkeypatch) -> None:
     monkeypatch.setenv("FRED_API_KEY", "secret-fred-key")
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/series/release"):
             return httpx.Response(200, json={"releases": []})
-        assert request.url.params.get("output_type") == "4"
+        assert request.url.params.get("output_type") == "1"
         return httpx.Response(
             200,
             json={
@@ -176,6 +176,66 @@ def test_fred_requests_initial_release_vintage(monkeypatch) -> None:
     result = FredAdapter(MarketDataConfig(), client=client).fetch(["SERIES"])
     released_at = result.data["released_at"][0]
     assert released_at.isoformat() == "2024-02-14T23:59:59+00:00"
+
+
+def test_fred_revision_pages_are_visible_to_as_of_queries(monkeypatch, tmp_path: Path) -> None:
+    from marketdata.adapters import fred_adapter
+    from marketdata.store.duckdb_store import MarketDataStore
+
+    monkeypatch.setenv("FRED_API_KEY", "test-fred-key")
+    monkeypatch.setattr(fred_adapter, "FRED_OBSERVATION_PAGE_SIZE", 1, raising=False)
+    requested_offsets: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/series/release"):
+            return httpx.Response(200, json={"releases": []})
+        if request.url.path.endswith("/series/observations"):
+            # Model the documented distinction: output_type=4 returns only the
+            # initial release; output_type=1 returns each real-time period.
+            all_revisions = [
+                {"date": "2024-01-01", "value": "10.0", "realtime_start": "2024-02-01"},
+                {"date": "2024-01-01", "value": "11.0", "realtime_start": "2024-03-01"},
+            ]
+            revisions = (
+                all_revisions
+                if request.url.params.get("output_type", "1") == "1"
+                else all_revisions[:1]
+            )
+            offset = int(request.url.params.get("offset", "0"))
+            limit = int(request.url.params.get("limit", "100000"))
+            requested_offsets.append(offset)
+            return httpx.Response(
+                200,
+                json={
+                    "count": len(revisions),
+                    "offset": offset,
+                    "limit": limit,
+                    "observations": revisions[offset : offset + limit],
+                },
+            )
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = FredAdapter(MarketDataConfig(), client=client).fetch(["SERIES"])
+    assert result.data.height == 2
+    assert requested_offsets == [0, 1]
+    assert sorted(result.data["released_at"].to_list()) == [
+        datetime(2024, 2, 1, 23, 59, 59, tzinfo=UTC),
+        datetime(2024, 3, 1, 23, 59, 59, tzinfo=UTC),
+    ]
+
+    with MarketDataStore(tmp_path / "fred_revisions.duckdb") as store:
+        store.init_schema()
+        store.upsert_df("macro_series", result.data, list(result.key_columns))
+        before_revision = store.as_of(
+            "macro_series", datetime(2024, 2, 15, tzinfo=UTC), series_id="SERIES"
+        )
+        after_revision = store.as_of(
+            "macro_series", datetime(2024, 3, 15, tzinfo=UTC), series_id="SERIES"
+        )
+
+    assert before_revision["value"].to_list() == [10.0]
+    assert after_revision["value"].to_list() == [11.0]
 
 
 def test_fred_fallback_uses_realtime_start_end_of_day(monkeypatch) -> None:

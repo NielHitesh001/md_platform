@@ -22,6 +22,7 @@ MACRO_SCHEMA: dict[str, pl.DataType] = {
     "source": pl.Utf8,
     "release_timing_unknown": pl.Boolean,
 }
+FRED_OBSERVATION_PAGE_SIZE = 100_000
 
 
 def _parse_release_ts(raw_ts: str) -> datetime:
@@ -86,6 +87,48 @@ class FredAdapter(BaseAdapter):
                 parsed.append(datetime(d.year, d.month, d.day, 13, 30, tzinfo=UTC))
         return sorted(parsed)
 
+    def _fetch_observations(
+        self,
+        client: httpx.Client,
+        params: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Fetch all observation vintages, following FRED's offset pagination."""
+        observations: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            page_params = {
+                **params,
+                "limit": FRED_OBSERVATION_PAGE_SIZE,
+                "offset": offset,
+            }
+            response = get_with_retry(
+                client,
+                f"{self.config.fred_base_url}/series/observations",
+                params=page_params,
+                max_retries=self.config.max_retries,
+                backoff_base_seconds=self.config.backoff_base_seconds,
+                sleep_fn=self._sleep_fn,
+            )
+            page_data = response.json()
+            page = page_data.get("observations", [])
+            if not page:
+                total_count = page_data.get("count")
+                if total_count is not None and offset < int(total_count):
+                    raise RuntimeError(
+                        "FRED observation pagination ended before the reported result count"
+                    )
+                break
+            observations.extend(page)
+            offset += len(page)
+            total_count = page_data.get("count")
+            if total_count is not None:
+                if offset >= int(total_count):
+                    break
+                continue
+            if len(page) < FRED_OBSERVATION_PAGE_SIZE:
+                break
+        return observations
+
     def fetch(
         self,
         series_ids: Sequence[str],
@@ -113,9 +156,9 @@ class FredAdapter(BaseAdapter):
                     "series_id": series_id,
                     "api_key": api_key,
                     "file_type": "json",
-                    # Keep the initial-release vintage output while requesting the
-                    # real-time interval used to identify later revisions.
-                    "output_type": 4,
+                    # Output type 1 returns observations by real-time period,
+                    # including revised values for the same observation date.
+                    "output_type": 1,
                     "realtime_start": (realtime_start or date(1776, 7, 4)).isoformat(),
                     "realtime_end": (realtime_end or date(9999, 12, 31)).isoformat(),
                 }
@@ -124,15 +167,7 @@ class FredAdapter(BaseAdapter):
                 if observation_end is not None:
                     params["observation_end"] = observation_end.isoformat()
 
-                obs_resp = get_with_retry(
-                    client,
-                    f"{self.config.fred_base_url}/series/observations",
-                    params=params,
-                    max_retries=self.config.max_retries,
-                    backoff_base_seconds=self.config.backoff_base_seconds,
-                    sleep_fn=self._sleep_fn,
-                )
-                observations = obs_resp.json().get("observations", [])
+                observations = self._fetch_observations(client, params)
 
                 for obs in observations:
                     rows_read += 1

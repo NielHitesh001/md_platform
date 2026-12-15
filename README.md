@@ -89,6 +89,10 @@ To run the service in the foreground, start it separately; it keeps running unti
 
 A local, single-machine market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic. Tests cover selected as-of restatement, date-boundary, split-adjustment, and idempotence cases. FRED release timestamps use a heuristic fallback that has not been checked against provider vintage data; these tests do not establish provider-level point-in-time correctness.
 
+FRED observations are fetched by real-time period so revisions are retained.
+Rows previously ingested when the adapter requested initial-release-only
+(`output_type=4`) data must be re-ingested to load later revisions.
+
 ## Why Polars
 
 This project uses **Polars** instead of pandas for data transformations because it provides strict column types/schemas, avoids implicit index alignment bugs, and interoperates with DuckDB and Parquet via Apache Arrow. (`pandas_market_calendars` outputs are converted directly to Python `date` sets.)
