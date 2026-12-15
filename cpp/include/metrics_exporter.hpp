@@ -169,10 +169,14 @@ public:
         // Ring saturation gauges
         sink.write_gauge("max_dist_ring_fill_ratio", snap.max_dist_ring_fill);
         sink.write_gauge("max_archive_ring_fill_ratio", snap.max_archive_ring_fill);
+        sink.write_gauge("partition_worker_max_queue_fill_ratio",
+                         platform.worker_queue_max_fill_ratio());
 
         // Correctness & operational counters
         sink.write_counter("sequence_gaps_total", snap.sequence_gaps);
         sink.write_counter("lvc_insert_failures_total", platform.lvc_insert_failures());
+        sink.write_counter("partition_worker_queue_push_failures_total",
+                           platform.worker_queue_push_failures());
         std::uint64_t archive_push_failures = 0;
         for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
             archive_push_failures += platform.partition_metrics(p).archive_push_failures;

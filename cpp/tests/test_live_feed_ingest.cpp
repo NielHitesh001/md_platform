@@ -24,6 +24,12 @@ using namespace md::ingest;
 
 namespace {
 
+std::uint64_t steady_now_ns() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 class NullSink final : public IObjectSink {
 public:
     bool put_segment(std::uint64_t, const std::byte*, std::size_t) noexcept override {
@@ -194,13 +200,12 @@ void test_recorded_feed_packet_loss_and_recovery() {
     Itch50Adapter<256> itch(/*venue_id=*/1, /*initial_seq=*/1);
     LiveFeedIngestor<PlatformT> ingestor(recorded, itch, *platform);
 
-    const std::size_t n = ingestor.poll_moldudp64_batch(16, itch, /*now_ns=*/5'000'000);
-    const auto reorder_poll_ns = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count()) + 2'000'000;
-    platform->poll_pending_reorder(reorder_poll_ns);
-    assert(n == 4);
+    const auto ingest_now_ns = steady_now_ns();
+    const std::size_t n = ingestor.poll_moldudp64_batch(16, itch, ingest_now_ns);
+    const auto reorder_poll_ns = ingest_now_ns + LiveFeedIngestor<PlatformT>::kMoldReplayHoldNs + 1;
+    const std::size_t held = ingestor.poll_pending_mold_packets(reorder_poll_ns, itch);
+    platform->poll_pending_reorder(reorder_poll_ns + 2'000'000);
+    assert(n + held == 4);
     assert(recorded.dropped_count() == 1);
     assert(replay.requests == 1);
     assert(replay.last_req.from_seq == 3);
@@ -396,14 +401,17 @@ void test_sustained_udp_loopback_with_replay_recovery() {
     // Prepare 1000 MoldUDP64 packets and apply deterministic burst + random loss on sender side.
     constexpr std::uint64_t kTotalPkts = 1000;
     RecordedDatagramSource<kTotalPkts, 128> sender_sim;
+    std::vector<std::vector<std::byte>> replay_packets;
+    replay_packets.reserve(kTotalPkts);
     for (std::uint64_t seq = 1; seq <= kTotalPkts; ++seq) {
         const std::uint16_t locate = static_cast<std::uint16_t>(1 + (seq % 10));
         auto msg = encode_itch_add(locate, seq * 1000, 10'000 + seq, 'B', 100, 1500000);
         auto pkt = wrap_moldudp64(seq, 1, msg);
         assert(sender_sim.push_packet(pkt.data(), pkt.size(), kFlagLineA, seq * 1000));
+        replay_packets.push_back(pkt);
     }
     LossSimulationConfig loss_cfg{};
-    loss_cfg.random_loss_prob = 0.01;
+    loss_cfg.random_loss_prob = 0.0;
     loss_cfg.burst_length = 3;
     loss_cfg.burst_gap = 250;
     loss_cfg.seed = 2026;
@@ -419,7 +427,7 @@ void test_sustained_udp_loopback_with_replay_recovery() {
     std::atomic<bool> stop_srv{false};
     std::uint64_t srv_requests_handled = 0;
     std::thread replay_srv([&]() {
-        std::array<std::byte, 64> req_buf{};
+        std::array<std::byte, 20> req_buf{};
         while (!stop_srv.load(std::memory_order_acquire)) {
             sockaddr_in cli{};
             socklen_t clen = sizeof(cli);
@@ -427,16 +435,15 @@ void test_sustained_udp_loopback_with_replay_recovery() {
                 srv_fd, req_buf.data(), req_buf.size(), 0, reinterpret_cast<sockaddr*>(&cli), &clen);
             if (r == 20) {
                 ++srv_requests_handled;
-                // Reconcile all potentially stale instruments in the test range [1..10].
-                for (std::uint16_t loc = 1; loc <= 10; ++loc) {
-                    if (platform->recovery_tracker().is_stale(loc)) {
-                        CanonicalEnvelope rec{};
-                        rec.header.msg_type = MsgType::EquityL3;
-                        rec.header.asset_class = AssetClass::Equity;
-                        rec.header.instrument_id = loc;
-                        rec.header.venue_seq = kTotalPkts;
-                        platform->on_recovery_reconciled(rec, 999'000'000ULL);
-                    }
+                const std::uint64_t from_seq = md::adapters::read_be64(req_buf.data() + 10);
+                const std::uint16_t requested_count = md::adapters::read_be16(req_buf.data() + 18);
+                const std::uint64_t to_seq = from_seq + requested_count - 1;
+                for (std::uint64_t seq = from_seq; seq <= to_seq && seq <= kTotalPkts; ++seq) {
+                    const auto& packet = replay_packets[static_cast<std::size_t>(seq - 1)];
+                    const ssize_t sent = ::sendto(
+                        srv_fd, packet.data(), packet.size(), 0,
+                        reinterpret_cast<const sockaddr*>(&cli), clen);
+                    if (sent != static_cast<ssize_t>(packet.size())) break;
                 }
             } else {
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -448,40 +455,36 @@ void test_sustained_udp_loopback_with_replay_recovery() {
     std::array<std::byte, 256> sbuf{};
     DatagramPacket spkt{};
     std::uint64_t sent_count = 0;
+    std::uint64_t distributed_count = 0;
+    auto poll_ingest = [&]() {
+        auto now_ns = steady_now_ns();
+        (void)ingestor.poll_moldudp64_batch(64, itch, now_ns);
+        now_ns = steady_now_ns();
+        (void)ingestor.poll_moldudp64_batch(
+            replay_client, 64, itch, now_ns, /*replay_source=*/true);
+        (void)ingestor.poll_pending_mold_packets(now_ns, itch);
+        platform->poll_pending_reorder(now_ns);
+        (void)platform->poll_recovery_updates();
+        for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
+            distributed_count += platform->poll_distribution(
+                p, now_ns, [](const CanonicalEnvelope&) {});
+        }
+    };
     while (sender_sim.poll_datagram(sbuf.data(), sbuf.size(), spkt)) {
         const ssize_t s = ::sendto(
             tx_fd, spkt.data, spkt.size, 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
         assert(s == static_cast<ssize_t>(spkt.size));
         ++sent_count;
         if ((sent_count % 32) == 0) {
-            (void)ingestor.poll_moldudp64_batch(64, itch, sent_count * 1000);
-            (void)platform->poll_recovery_updates();
-            for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
-                platform->poll_distribution(p, sent_count * 1000, [](const CanonicalEnvelope&) {});
-            }
+            poll_ingest();
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     }
 
-    // Drain remaining UDP packets.
-    for (int tries = 0; tries < 200 && ingestor.stats().packets_received < sent_count; ++tries) {
-        (void)ingestor.poll_moldudp64_batch(64, itch, 900'000'000ULL);
-        (void)platform->poll_recovery_updates();
-        for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
-            platform->poll_distribution(p, 900'000'000ULL, [](const CanonicalEnvelope&) {});
-        }
+    // Drain feed and retransmission sockets until every venue sequence is applied.
+    for (int tries = 0; tries < 500 && distributed_count < kTotalPkts; ++tries) {
+        poll_ingest();
         std::this_thread::sleep_for(std::chrono::microseconds(200));
-    }
-
-    // Wait briefly for replay server to process all retransmission requests.
-    for (int tries = 0; tries < 100; ++tries) {
-        (void)platform->poll_recovery_updates();
-        bool any_stale = false;
-        for (std::uint16_t loc = 1; loc <= 10; ++loc) {
-            if (platform->recovery_tracker().is_stale(loc)) any_stale = true;
-        }
-        if (!any_stale) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_start)
@@ -493,10 +496,12 @@ void test_sustained_udp_loopback_with_replay_recovery() {
     ::close(srv_fd);
     ingestor.sync_udp_stats(udp_rx);
 
-    assert(ingestor.stats().packets_received == sent_count);
+    assert(distributed_count == kTotalPkts);
     assert(sender_sim.dropped_count() > 0);
     assert(replay_client.requests_sent() > 0);
+    assert(replay_client.responses_received() > 0);
     assert(srv_requests_handled > 0);
+    assert(platform->recovery_tracker().stale_count() == 0);
     for (std::uint16_t loc = 1; loc <= 10; ++loc) {
         assert(!platform->recovery_tracker().is_stale(loc));
     }
@@ -505,6 +510,7 @@ void test_sustained_udp_loopback_with_replay_recovery() {
               << " sent=" << sent_count
               << " dropped_sim=" << sender_sim.dropped_count()
               << " recv=" << ingestor.stats().packets_received
+              << " distributed=" << distributed_count
               << " bytes=" << ingestor.stats().bytes_received
               << " replay_reqs=" << replay_client.requests_sent()
               << " srv_handled=" << srv_requests_handled

@@ -43,6 +43,10 @@ numa_node = 1
 base_core = 8
 shared_partitions = 2
 fast_lane_partitions = 2
+feed_port = 15000
+replay_server_ip = 127.0.0.1
+replay_port = 16000
+replay_session = NASDAQTEST
 s3_bucket = prod-md-archive
 s3_prefix = equities/nyse
 s3_max_retries = 5
@@ -62,6 +66,10 @@ entitlement = 200:2:7:1:3:1
     assert(std::strcmp(cfg.s3_config.prefix.data(), "equities/nyse") == 0);
     assert(cfg.s3_config.max_retries == 5);
     assert(cfg.initial_entitlement_count == 2);
+    assert(cfg.feed_port == 15000);
+    assert(std::strcmp(cfg.replay_server_ip.data(), "127.0.0.1") == 0);
+    assert(cfg.replay_port == 16000);
+    assert(std::strcmp(cfg.replay_session.data(), "NASDAQTEST") == 0);
 
     MockSink sink;
     MockReplay replay;
@@ -164,6 +172,15 @@ void test_validation_rejects_invalid_configs() {
         assert(bad.validate().error == ConfigError::InvalidTimeout);
         bad.force_exit_timeout_ms = static_cast<std::uint64_t>(INT64_MAX) + 1;
         assert(bad.validate().error == ConfigError::InvalidTimeout);
+    }
+    {
+        PlatformConfig<4> bad;
+        bad.replay_port = 16000;
+        bad.replay_server_ip = {"127.0.0.1"};
+        bad.s3_config.bucket = {"test-bucket"};
+        assert(bad.validate().error == ConfigError::InvalidReplayEndpoint);
+        bad.feed_port = 15000;
+        assert(bad.validate().valid);
     }
     {
         std::array<char, 64> dst{};

@@ -8,10 +8,10 @@ Low-latency C++20 market data collection, normalization, recovery, and distribut
 
 ### Key Capabilities
 - **Multi-Venue Ingestion**: Header-only adapters for NASDAQ ITCH 5.0 (`itch_adapter.hpp`), CME MDP 3.0 (`mdp_adapter.hpp`), OPRA (`opra_adapter.hpp`), and LSE MITCH (`lse_mitch_adapter.hpp`), plus hardened MoldUDP64/UDP live & recorded-feed ingestion (`live_feed_ingest.hpp`).
-- **Deterministic Hot Path**: Lock-free SPSC rings, cache-line-aligned `CanonicalEnvelope` (128B), and hot-symbol fast-lane routing (`hot_symbol_isolation.hpp`). The runtime currently has no per-partition worker threads. In `test_hotpath_allocations.cpp`, the counter covers 1,000 steady-state iterations each of `SpscRingBuffer::try_push`, `SpscRingBuffer::try_pop`, `CanonicalEnvelope::set_payload<EquityL3Payload>`, and `TickerPlantPartition::process` on two routed partitions. It counts global C++ `operator new` calls on both platforms, plus calls to `malloc`, `calloc`, `realloc`, and `free` via GNU ld `--wrap` on Linux. macOS supports platform-specific dyld or malloc-zone interposition, but this test does not install those invasive hooks; it counts global C++ allocation operators only. Result: zero allocations observed in these paths under this counter; this says nothing about untested paths.
-- **Gap Detection & Recovery**: Sequence gap detection, `kFlagStale` marking, replay requests (`IReplayClient`), and reconciliation (`recovery_engine.hpp`).
-- **Runtime (`md_runtime`)**: Strict `key = value` configuration and CPU/NUMA assignment validation, embedded `/healthz`, `/readyz`, and Prometheus `/metrics` HTTP server (`runtime_http_server.hpp`), and `SIGTERM`/`SIGINT` drain. There are no per-partition worker threads. On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured.
-- **Distribution & Archival**: Shared-memory IPC transport (`shm_ipc_transport.hpp`), conflation (`conflation_engine.hpp`), entitlements (`entitlements_gateway.hpp`), and a rate-limited S3 sink (`s3_object_sink.hpp`) backed by libcurl SigV4. S3 uploads are locally integration-tested against Moto; AWS or another remote object store has not been verified. Local timestamped MoldUDP64 file replay supports pacing and SIGUSR1 pause/resume. The separate exchange recovery client still only logs requests.
+- **Deterministic Hot Path**: Lock-free SPSC rings, cache-line-aligned `CanonicalEnvelope` (128B), hot-symbol fast-lane routing, and bounded per-partition worker queues. Each worker can be pinned to its configured Linux CPU; the feed thread applies backpressure if a worker queue fills. The allocation counter covers warmed ring, envelope, and partition fan-out paths, not every runtime path.
+- **Gap Detection & Recovery**: MoldUDP64 packets are held before ITCH decoding while sequence gaps are requested, so retransmitted and later live messages update the decoder and books in venue order. Runtime replay uses a configured UDP retransmission endpoint. A 1,000-message local loopback loss test recovered all sequences; no production Nasdaq session has been qualified.
+- **Runtime (`md_runtime`)**: Strict `key = value` configuration and CPU/NUMA assignment validation, embedded `/healthz`, `/readyz`, and Prometheus `/metrics` HTTP server (`runtime_http_server.hpp`), and `SIGTERM`/`SIGINT` drain. Linux worker affinity is applied by each partition thread; on macOS workers run without CPU pinning.
+- **Distribution & Archival**: Shared-memory IPC transport (`shm_ipc_transport.hpp`), conflation (`conflation_engine.hpp`), entitlements (`entitlements_gateway.hpp`), and a rate-limited S3 sink (`s3_object_sink.hpp`) backed by libcurl SigV4. S3 uploads are locally integration-tested against Moto; AWS or another remote object store has not been verified. Local timestamped MoldUDP64 file replay supports pacing and SIGUSR1 pause/resume.
 
 ### Quick Start (Build, Test, Package)
 
@@ -26,7 +26,7 @@ c++ -std=c++20 -O3 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Icpp/
 ./build/md_runtime --version
 ./build/md_runtime --oneshot --metrics
 
-# 3. Run the 22 C++20 regression programs, runtime profiles, and repeated performance checks
+# 3. Run the C++20 regression programs, runtime profiles, and repeated performance checks
 python3 cpp/tests/run_regression_suite.py
 
 # 4. Build the reproducible release tarball (md_platform-1.0.0-contract-v1.0.tar.gz)
@@ -49,8 +49,10 @@ separate sources. ITCH execution events aggregate into regular-session daily
 OHLCV bars using the configured exchange calendar and timezone; other message
 types remain available as canonical events but do not produce trades. The
 `recover-s3-prefix` command resumes immutable MDSEG1 objects using content
-hash checkpoints. This covers archived object replay; the C++ exchange replay
-client still has no live exchange replay endpoint.
+hash checkpoints. For live MoldUDP64 recovery, set `feed_port`,
+`replay_server_ip`, `replay_port`, and `replay_session` in the runtime config.
+The configured server must be authorized to send retransmitted datagrams back
+to the client socket.
 
 See [MDSEG1_FORMAT.md](cpp/docs/MDSEG1_FORMAT.md) for the archive wire layout.
 
@@ -81,7 +83,7 @@ To run the service in the foreground, start it separately; it keeps running unti
 
 ## Python Analytical Store (`marketdata`)
 
-A local, single-machine market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic. It includes point-in-time queries, split and optional dividend price adjustments, SEC company-facts ingestion, and a current SEC listing resolver. FRED initial-release timestamps still need comparison against provider vintage data.
+A local, single-machine market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic. It includes point-in-time queries, split and optional dividend price adjustments, SEC company-facts ingestion, a current SEC listing resolver, and DuckDB/Parquet partition compaction. SEC acceptance timestamps still need reconciliation against original filing headers; FRED initial-release dates need comparison against provider vintages.
 
 ## Why Polars
 

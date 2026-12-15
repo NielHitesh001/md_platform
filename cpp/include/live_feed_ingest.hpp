@@ -618,7 +618,8 @@ struct MoldUdp64Header {
 
 // UDP MoldUDP64 retransmission client implementing md::recovery::IReplayClient.
 // Sends a standard 20-byte MoldUDP64 request packet (10-byte session + 8-byte BE seq + 2-byte BE count).
-class UdpMoldReplayClient final : public md::recovery::IReplayClient {
+class UdpMoldReplayClient final : public md::recovery::IReplayClient,
+                                  public IDatagramSource {
 public:
     UdpMoldReplayClient() noexcept = default;
     ~UdpMoldReplayClient() override { close_socket(); }
@@ -655,7 +656,10 @@ public:
 
     bool request_replay(const md::recovery::ReplayRequest& req) noexcept override {
         ++requests_sent_;
-        if (!connected_ || fd_ < 0 || req.to_seq < req.from_seq) return false;
+        if (!connected_ || fd_ < 0 || req.to_seq < req.from_seq) {
+            ++send_failures_;
+            return false;
+        }
         const std::uint64_t span = (req.to_seq - req.from_seq) + 1;
         const std::uint16_t count =
             (span > 0xFFFEULL) ? static_cast<std::uint16_t>(0xFFFEU) : static_cast<std::uint16_t>(span);
@@ -682,9 +686,42 @@ public:
         return false;
     }
 
+    [[nodiscard]] bool poll_datagram(std::byte* buf,
+                                     std::size_t buf_cap,
+                                     DatagramPacket& out_pkt) noexcept override {
+        if (fd_ < 0 || buf == nullptr || buf_cap == 0) return false;
+        sockaddr_in source{};
+        socklen_t source_len = sizeof(source);
+        const ssize_t received = ::recvfrom(fd_, buf, buf_cap, 0,
+                                            reinterpret_cast<sockaddr*>(&source), &source_len);
+        if (received < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                ++receive_errors_;
+            }
+            return false;
+        }
+        if (source.sin_addr.s_addr != server_addr_.sin_addr.s_addr) {
+            ++unexpected_sources_;
+            return false;
+        }
+        out_pkt = DatagramPacket{
+            .data = buf,
+            .size = static_cast<std::size_t>(received),
+            .line_flag = md::hotpath::kFlagLineA,
+            .nic_ingest_ts_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count()),
+        };
+        ++responses_received_;
+        return true;
+    }
+
     [[nodiscard]] int socket_fd() const noexcept { return fd_; }
     [[nodiscard]] std::uint64_t requests_sent() const noexcept { return requests_sent_; }
     [[nodiscard]] std::uint64_t send_failures() const noexcept { return send_failures_; }
+    [[nodiscard]] std::uint64_t responses_received() const noexcept { return responses_received_; }
+    [[nodiscard]] std::uint64_t receive_errors() const noexcept { return receive_errors_; }
+    [[nodiscard]] std::uint64_t unexpected_sources() const noexcept { return unexpected_sources_; }
     [[nodiscard]] const md::recovery::ReplayRequest& last_request() const noexcept {
         return last_request_;
     }
@@ -704,6 +741,9 @@ private:
     bool connected_{false};
     std::uint64_t requests_sent_{0};
     std::uint64_t send_failures_{0};
+    std::uint64_t responses_received_{0};
+    std::uint64_t receive_errors_{0};
+    std::uint64_t unexpected_sources_{0};
     md::recovery::ReplayRequest last_request_{};
 };
 
@@ -749,11 +789,62 @@ public:
     std::size_t poll_moldudp64_batch(std::size_t max_datagrams,
                                      MoldAdapterT& mold_adapter,
                                      std::uint64_t now_ns) noexcept {
-        (void)now_ns;  // Reorder deadlines are advanced by the caller's separate poll path.
+        return poll_moldudp64_batch_from(source_, max_datagrams, mold_adapter, now_ns,
+                                         /*replay_source=*/false);
+    }
+
+    template <typename MoldAdapterT>
+    std::size_t poll_moldudp64_batch(IDatagramSource& source,
+                                     std::size_t max_datagrams,
+                                     MoldAdapterT& mold_adapter,
+                                     std::uint64_t now_ns,
+                                     bool replay_source = true) noexcept {
+        return poll_moldudp64_batch_from(source, max_datagrams, mold_adapter, now_ns,
+                                         replay_source);
+    }
+
+    template <typename MoldAdapterT>
+    std::size_t poll_pending_mold_packets(std::uint64_t now_ns,
+                                          MoldAdapterT& mold_adapter) noexcept {
+        if (pending_mold_count_ == 0 || mold_gap_started_ns_ == 0 ||
+            now_ns < mold_gap_started_ns_) return 0;
+        const auto elapsed = now_ns - mold_gap_started_ns_;
+        if (elapsed < kMoldReplayHoldNs) {
+            if (now_ns >= mold_last_request_ns_ &&
+                now_ns - mold_last_request_ns_ >= kMoldReplayRetryNs) {
+                request_missing_mold_range(now_ns, /*retry=*/true);
+            }
+            return 0;
+        }
+
+        // The replay window expired. Advance to the first buffered packet; the platform's
+        // sequence gate then emits a gap/stale marker while preserving subsequent ordering.
+        const std::size_t oldest = find_oldest_pending_mold_packet();
+        auto packet = pending_mold_[oldest];
+        remove_pending_mold_packet(oldest);
+        next_mold_sequence_ = packet.sequence;
+        mold_gap_started_ns_ = 0;
+        std::size_t count = process_mold_packet(packet.bytes.data(), packet.size,
+                                                packet.sequence, packet.message_count,
+                                                packet.line_flag, packet.ingest_ts_ns,
+                                                now_ns, mold_adapter,
+                                                packet.replay_source);
+        next_mold_sequence_ += packet.message_count;
+        count += drain_pending_mold_packets(now_ns, mold_adapter);
+        return count;
+    }
+
+private:
+    template <typename MoldAdapterT>
+    std::size_t poll_moldudp64_batch_from(IDatagramSource& source,
+                                          std::size_t max_datagrams,
+                                          MoldAdapterT& mold_adapter,
+                                          std::uint64_t now_ns,
+                                          bool replay_source) noexcept {
         std::size_t total_envelopes = 0;
         for (std::size_t i = 0; i < max_datagrams; ++i) {
             DatagramPacket pkt{};
-            if (!source_.poll_datagram(rx_buf_.data(), rx_buf_.size(), pkt)) {
+            if (!source.poll_datagram(rx_buf_.data(), rx_buf_.size(), pkt)) {
                 ++stats_.empty_polls;
                 break;
             }
@@ -778,53 +869,71 @@ public:
                 end_of_session_ = true;
                 continue;
             }
-
-            if (!session_initialized_ || hdr.session != current_session_) {
-                current_session_ = hdr.session;
-                session_initialized_ = true;
-                platform_.reset_feed_session(hdr.sequence);
-            }
-
-            // Validate message framing boundaries for all `hdr.message_count` messages before decoding.
-            const std::byte* payload = pkt.data + 20;
-            const std::size_t payload_len = pkt.size - 20;
-            std::size_t offset = 0;
-            bool framing_valid = true;
-            for (std::uint16_t m = 0; m < hdr.message_count; ++m) {
-                if (offset + 2 > payload_len) {
-                    framing_valid = false;
-                    break;
-                }
-                const std::uint16_t msg_len = md::adapters::read_be16(payload + offset);
-                if (msg_len == 0 || offset + 2 + msg_len > payload_len) {
-                    framing_valid = false;
-                    break;
-                }
-                offset += 2 + msg_len;
-            }
-            if (!framing_valid || offset != payload_len) {
+            if (!validate_mold_payload(pkt.data, pkt.size, hdr.message_count) ||
+                hdr.sequence > UINT64_MAX - hdr.message_count) {
                 ++stats_.parse_errors;
                 continue;
             }
 
-            mold_adapter.set_next_seq(hdr.sequence);
-            const std::uint64_t prev_malformed = driver_.metrics().malformed_packets;
-            const std::size_t n = driver_.process_datagram(
-                payload,
-                payload_len,
-                pkt.nic_ingest_ts_ns,
-                [&](const md::hotpath::CanonicalEnvelope& env) noexcept {
-                    const auto process_now_ns = static_cast<std::uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count());
-                    platform_.on_feed_packet(env, pkt.line_flag, process_now_ns);
-                });
-            if (driver_.metrics().malformed_packets > prev_malformed) {
-                stats_.parse_errors += (driver_.metrics().malformed_packets - prev_malformed);
+            if (!session_initialized_) {
+                if (replay_source) {
+                    ++stats_.parse_errors;
+                    continue;
+                }
+                current_session_ = hdr.session;
+                session_initialized_ = true;
+                platform_.reset_feed_session(hdr.sequence);
+                next_mold_sequence_ = hdr.sequence;
+            } else if (hdr.session != current_session_) {
+                if (replay_source) {
+                    ++stats_.parse_errors;
+                    continue;
+                }
+                current_session_ = hdr.session;
+                pending_mold_count_ = 0;
+                mold_gap_started_ns_ = 0;
+                mold_last_request_ns_ = 0;
+                next_mold_sequence_ = hdr.sequence;
+                platform_.reset_feed_session(hdr.sequence);
             }
-            stats_.envelopes_forwarded += n;
-            total_envelopes += n;
+            if (hdr.session != current_session_) continue;
+            if (hdr.sequence < next_mold_sequence_) continue;
+            if (hdr.sequence > next_mold_sequence_) {
+                if (!has_pending_mold_sequence(hdr.sequence)) {
+                    if (pending_mold_count_ == kMoldReorderCapacity) {
+                        poll_pending_mold_packets(now_ns + kMoldReplayHoldNs, mold_adapter);
+                        if (hdr.sequence < next_mold_sequence_) continue;
+                        if (hdr.sequence == next_mold_sequence_) {
+                            total_envelopes += process_mold_packet(
+                                pkt.data, pkt.size, hdr.sequence, hdr.message_count,
+                                pkt.line_flag, pkt.nic_ingest_ts_ns, now_ns,
+                                mold_adapter, replay_source);
+                            next_mold_sequence_ += hdr.message_count;
+                            total_envelopes += drain_pending_mold_packets(now_ns, mold_adapter);
+                            continue;
+                        }
+                    }
+                    if (pending_mold_count_ < kMoldReorderCapacity) {
+                        auto& queued = pending_mold_[pending_mold_count_++];
+                        queued.size = pkt.size;
+                        queued.sequence = hdr.sequence;
+                        queued.message_count = hdr.message_count;
+                        queued.line_flag = pkt.line_flag;
+                        queued.ingest_ts_ns = pkt.nic_ingest_ts_ns;
+                        queued.queued_ns = now_ns;
+                        queued.replay_source = replay_source;
+                        std::memcpy(queued.bytes.data(), pkt.data, pkt.size);
+                    }
+                }
+                if (mold_gap_started_ns_ == 0) mold_gap_started_ns_ = now_ns;
+                request_missing_mold_range(now_ns);
+                continue;
+            }
+            total_envelopes += process_mold_packet(
+                pkt.data, pkt.size, hdr.sequence, hdr.message_count, pkt.line_flag,
+                pkt.nic_ingest_ts_ns, now_ns, mold_adapter, replay_source);
+            next_mold_sequence_ += hdr.message_count;
+            total_envelopes += drain_pending_mold_packets(now_ns, mold_adapter);
         }
         if constexpr (requires { mold_adapter.order_table_overflows(); }) {
             stats_.order_table_overflows.store(
@@ -833,6 +942,144 @@ public:
         return total_envelopes;
     }
 
+public:
+
+    static constexpr std::uint64_t kMoldReplayHoldNs = 25'000'000ULL;
+    static constexpr std::uint64_t kMoldReplayRetryNs = 5'000'000ULL;
+    static constexpr std::size_t kMoldReorderCapacity = 512;
+
+private:
+    struct PendingMoldPacket {
+        std::array<std::byte, MaxDatagramBytes> bytes{};
+        std::size_t size{0};
+        std::uint64_t sequence{0};
+        std::uint16_t message_count{0};
+        std::uint8_t line_flag{md::hotpath::kFlagLineA};
+        std::uint64_t ingest_ts_ns{0};
+        std::uint64_t queued_ns{0};
+        bool replay_source{false};
+    };
+
+    [[nodiscard]] static bool validate_mold_payload(const std::byte* data,
+                                                    std::size_t len,
+                                                    std::uint16_t message_count) noexcept {
+        if (data == nullptr || len < 20 || message_count == 0) return false;
+        const std::byte* payload = data + 20;
+        const std::size_t payload_len = len - 20;
+        std::size_t offset = 0;
+        for (std::uint16_t m = 0; m < message_count; ++m) {
+            if (offset + 2 > payload_len) return false;
+            const std::uint16_t msg_len = md::adapters::read_be16(payload + offset);
+            if (msg_len == 0 || offset + 2 + msg_len > payload_len) return false;
+            offset += 2 + msg_len;
+        }
+        return offset == payload_len;
+    }
+
+    [[nodiscard]] bool has_pending_mold_sequence(std::uint64_t sequence) const noexcept {
+        for (std::size_t i = 0; i < pending_mold_count_; ++i) {
+            if (pending_mold_[i].sequence == sequence) return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::size_t find_oldest_pending_mold_packet() const noexcept {
+        std::size_t oldest = 0;
+        for (std::size_t i = 1; i < pending_mold_count_; ++i) {
+            if (pending_mold_[i].sequence < pending_mold_[oldest].sequence) oldest = i;
+        }
+        return oldest;
+    }
+
+    void remove_pending_mold_packet(std::size_t index) noexcept {
+        if (index >= pending_mold_count_) return;
+        pending_mold_[index] = pending_mold_[--pending_mold_count_];
+    }
+
+    void request_missing_mold_range(std::uint64_t now_ns, bool retry = false) noexcept {
+        if (pending_mold_count_ == 0) return;
+        const std::size_t oldest = find_oldest_pending_mold_packet();
+        if (pending_mold_[oldest].sequence <= next_mold_sequence_) return;
+        platform_.request_replay_range(next_mold_sequence_,
+                                       pending_mold_[oldest].sequence - 1, now_ns, retry);
+        mold_last_request_ns_ = now_ns;
+    }
+
+    template <typename MoldAdapterT>
+    std::size_t process_mold_packet(const std::byte* data,
+                                    std::size_t size,
+                                    std::uint64_t sequence,
+                                    std::uint16_t message_count,
+                                    std::uint8_t line_flag,
+                                    std::uint64_t ingest_ts_ns,
+                                    std::uint64_t now_ns,
+                                    MoldAdapterT& mold_adapter,
+                                    bool replay_source) noexcept {
+        if (!validate_mold_payload(data, size, message_count) ||
+            sequence > UINT64_MAX - message_count) {
+            ++stats_.parse_errors;
+            return 0;
+        }
+        const std::byte* payload = data + 20;
+        const std::size_t payload_len = size - 20;
+        mold_adapter.set_next_seq(sequence);
+        const std::uint64_t prev_malformed = driver_.metrics().malformed_packets;
+        const std::size_t count = driver_.process_datagram(
+            payload, payload_len, ingest_ts_ns,
+            [&](const md::hotpath::CanonicalEnvelope& decoded) noexcept {
+                auto env = decoded;
+                if (replay_source) env.header.flags |= md::hotpath::kFlagRecovered;
+                platform_.on_feed_packet(env, line_flag, now_ns);
+            });
+        if (driver_.metrics().malformed_packets > prev_malformed) {
+            stats_.parse_errors += driver_.metrics().malformed_packets - prev_malformed;
+        }
+        if (replay_source) {
+            platform_.on_replay_sequence_applied(sequence + message_count - 1);
+        }
+        stats_.envelopes_forwarded += count;
+        return count;
+    }
+
+    template <typename MoldAdapterT>
+    std::size_t drain_pending_mold_packets(std::uint64_t now_ns,
+                                           MoldAdapterT& mold_adapter) noexcept {
+        std::size_t count = 0;
+        for (;;) {
+            for (std::size_t i = 0; i < pending_mold_count_;) {
+                if (pending_mold_[i].sequence < next_mold_sequence_) {
+                    remove_pending_mold_packet(i);
+                } else {
+                    ++i;
+                }
+            }
+            std::size_t found = pending_mold_count_;
+            for (std::size_t i = 0; i < pending_mold_count_; ++i) {
+                if (pending_mold_[i].sequence == next_mold_sequence_) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found == pending_mold_count_) break;
+            const auto packet = pending_mold_[found];
+            remove_pending_mold_packet(found);
+            count += process_mold_packet(packet.bytes.data(), packet.size, packet.sequence,
+                                         packet.message_count, packet.line_flag,
+                                         packet.ingest_ts_ns, now_ns, mold_adapter,
+                                         packet.replay_source);
+            next_mold_sequence_ += packet.message_count;
+        }
+        if (pending_mold_count_ == 0) {
+            mold_gap_started_ns_ = 0;
+            mold_last_request_ns_ = 0;
+        } else {
+            if (mold_gap_started_ns_ == 0) mold_gap_started_ns_ = now_ns;
+            request_missing_mold_range(now_ns);
+        }
+        return count;
+    }
+
+public:
     // Runs a clean, non-busy-waiting ingest loop against a UdpDatagramSource until
     // `source.request_stop()` or `end_of_session()` is reached.
     template <typename MoldAdapterT>
@@ -871,10 +1118,15 @@ private:
     md::adapters::FeedSessionDriver driver_;
     PlatformT& platform_;
     std::array<std::byte, MaxDatagramBytes> rx_buf_{};
+    std::array<PendingMoldPacket, kMoldReorderCapacity> pending_mold_{};
     IngestStats stats_{};
     bool end_of_session_{false};
     bool session_initialized_{false};
     std::array<char, 10> current_session_{};
+    std::size_t pending_mold_count_{0};
+    std::uint64_t next_mold_sequence_{0};
+    std::uint64_t mold_gap_started_ns_{0};
+    std::uint64_t mold_last_request_ns_{0};
 };
 
 }  // namespace md::ingest

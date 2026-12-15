@@ -3,7 +3,7 @@
 ## 1. Library vs. Runtime Separation
 
 - **Core Library (`cpp/include/`)**: Header-only C++20 (`md::hotpath`, `md::adapters`, `md::recovery`, `md::dist`, `md::archive`, `md::query`, `md::control`, `md::config`, `md::platform`, `md::ingest`). Contains no `main()` entrypoint. The allocation result is: zero allocations observed in these paths under this counter. Exact exercised functions, counter mechanisms, and platform limits are in [ADR_HOTPATH_INVARIANTS.md](ADR_HOTPATH_INVARIANTS.md).
-- **Thin Runtime Layer (`cpp/src/md_runtime_main.cpp`)**: Parses CLI flags and key=value configuration, validates CPU/NUMA assignments, wires UDP/recorded-feed ingestion, serves `/healthz`, `/readyz`, `/metrics` on a cold-path thread, and calls `graceful_shutdown_drain()` on `SIGTERM`/`SIGINT`. The runtime has no per-partition worker threads. On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured. S3 uploads use libcurl SigV4 and verify acknowledged objects with HEAD; exchange recovery requests still only log and do not connect to a replay service.
+- **Thin Runtime Layer (`cpp/src/md_runtime_main.cpp`)**: Parses CLI flags and key=value configuration, validates CPU/NUMA assignments, wires UDP/recorded-feed ingestion, runs one bounded worker per compiled partition, serves `/healthz`, `/readyz`, `/metrics` on a cold-path thread, and drains on `SIGTERM`/`SIGINT`. Linux workers apply configured affinity; macOS runs them unpinned. S3 uploads use libcurl SigV4 and verify acknowledged objects with HEAD. Live MoldUDP64 re-requests use configured UDP endpoints and are locally loopback-tested.
 
 ---
 
@@ -65,12 +65,11 @@ For a non-blocking one-shot verification with Prometheus snapshot printed to std
   --log-level info
 ```
 
-> [!NOTE]
-> The runtime does not create per-partition worker threads. On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured. `--allow-overlapping-cores` relaxes validation.
+Each compiled partition runs on its own bounded-queue worker. On Linux, the worker applies the CPU assigned to that partition; on macOS, affinity remains unpinned. A full worker queue blocks feed ingestion until space is available and increments `partition_worker_queue_push_failures_total`. `--allow-overlapping-cores` relaxes CPU assignment validation.
 
 ### 3.4 With Recorded-Feed Replay
 
-The startup banner states `tcp_exchange_replay=not-live`. `--replay-file` reads a local capture; exchange replay requests remain logging-only. Captures use an exchange-neutral container around MoldUDP64 packets:
+`--replay-file` reads a local capture. Captures use an exchange-neutral container around MoldUDP64 packets:
 
 * Versioned `MDREC1\r\n` files contain repeated `[8-byte BE source timestamp in ns][4-byte BE packet length][MoldUDP64 datagram]` records. The runtime preserves each source timestamp as the packet ingress timestamp and uses timestamp deltas for playback pacing.
 * Legacy files contain repeated `[4-byte BE packet length][MoldUDP64 datagram]` records. They remain supported without source timestamps or timestamp-based pacing.
@@ -86,7 +85,31 @@ The startup banner states `tcp_exchange_replay=not-live`. `--replay-file` reads 
   --metrics
 ```
 
-The versioned container is generic; exchange-specific packet decoding stays in the selected feed adapter. S3 archival wraps native `CanonicalEnvelope` records in an `MDSEG1` header with format version, byte order, record size, and count. Python's `marketdata process-s3-segment` imports MDSEG1 objects (little- and big-endian envelope fields) into DuckDB/Parquet, validates headers, aggregates ITCH executions into exchange-session OHLCV bars, runs quality checks, exports CSV/JSONL, and uploads verified artifacts under the selected output prefix. `marketdata recover-s3-prefix` replays uncheckpointed S3 segments idempotently. Format offsets and timestamp semantics are documented in [MDSEG1_FORMAT.md](MDSEG1_FORMAT.md). Exchange replay requests remain logging-only; this recovery command covers archived S3 segments, not missing exchange sequence ranges.
+### 3.5 With Live MoldUDP64 Retransmission
+
+Configure the feed and venue re-request endpoint in the key/value config. The
+replay session string is padded to MoldUDP64's 10-byte session field; its
+configured value must match the live feed session.
+
+~~~ini
+feed_bind_ip = 0.0.0.0
+feed_port = 15000
+replay_server_ip = 192.0.2.10
+replay_port = 15001
+replay_session = NASDAQTEST
+~~~
+
+Then start the runtime with that config. On a sequence gap, it sends a MoldUDP64
+re-request and holds later feed datagrams before ITCH decoding. Replay datagrams
+are read from the same UDP socket used to send the request, filtered to the
+configured server, and merged with held feed packets by sequence. The hold window
+retries requests every 5 ms and releases the oldest buffered packet after 25 ms
+if replay has not filled the gap; the platform then marks the stream stale and
+reports the unrecovered range. The local loopback integration test verifies this
+request/response path. A real venue session, endpoint, and network policy still
+need operator configuration and validation.
+
+The versioned container is generic; exchange-specific packet decoding stays in the selected feed adapter. S3 archival wraps native `CanonicalEnvelope` records in an `MDSEG1` header with format version, byte order, record size, and count. Python's `marketdata process-s3-segment` imports MDSEG1 objects (little- and big-endian envelope fields) into DuckDB/Parquet, validates headers, aggregates ITCH executions into exchange-session OHLCV bars, runs quality checks, exports CSV/JSONL, and uploads verified artifacts under the selected output prefix. `marketdata recover-s3-prefix` replays uncheckpointed S3 segments idempotently. Format offsets and timestamp semantics are documented in [MDSEG1_FORMAT.md](MDSEG1_FORMAT.md). Exchange sequence recovery is implemented for MoldUDP64 over UDP; production venue access still requires a configured session, endpoint, and network authorization.
 
 ---
 
@@ -159,6 +182,7 @@ md_platform_sequence_gaps_total{venue_id="1"} 0
 | `md_platform_unrecovered_gaps` | Active unrecovered sequence gap count | `> 0` for `> 15s` (Critical) | Gap did not reconcile via replay within SLA; downstream book is stale. |
 | `md_platform_sequence_gaps_total` | Cumulative detected sequence gaps | `increase(...[1m]) > 0` (Warn), `>= 5` in `5m` (Crit) | Indicates packet loss on NIC, switch, or OS receive buffer. |
 | `md_platform_lvc_insert_failures_total` | New instruments rejected because the fixed LVC table is full | `increase(...[1m]) > 0` (Critical) | Snapshot and book queries are unavailable for affected instruments; increase `MaxInstruments` and rebuild. |
+| `md_platform_partition_worker_queue_push_failures_total` | Worker queue filled and feed ingress waited before enqueueing | `increase(...[1m]) > 0` (Warn) | Feed processing is backpressured; review worker CPU assignment and input burst size. |
 | `md_platform_ingest_parse_errors_total` | Malformed MoldUDP64 / ITCH datagrams rejected | `increase(...[1m]) > 0` (Warn) | Upstream framing corruption, wrong venue port, or protocol mismatch. |
 | `md_platform_ingest_os_drops_total` | Kernel UDP socket drops (`SO_RXQ_OVFL` on Linux; `0` on macOS) | `increase(...[1m]) > 0` (Critical) | OS socket buffer overflowing; increase `feed_rcvbuf_bytes` / `rmem_max`. |
 | `md_platform_max_dist_ring_fill_ratio` | Highest distribution ring fill (`0.0–1.0`) | `>= 0.80` (Warn), `>= 0.95` (Crit) | Edge consumers are lagging; at `0.95` `/readyz` flips to `503`. |
@@ -171,7 +195,7 @@ md_platform_sequence_gaps_total{venue_id="1"} 0
 
 ## 6. Linux Core Isolation Guidance (Limited Runtime Application)
 
-These host settings may help a future pinned-worker deployment. The current runtime does not apply NUMA memory binding. On Linux, requested affinity applies only to the single runtime thread; macOS is validation-only, and no performance effect has been measured. Measure any eventual implementation on the target host before setting an SLA:
+These host settings may help a pinned-worker deployment. The runtime applies configured CPU affinity to partition workers on Linux, but does not apply NUMA memory binding. macOS runs workers without CPU pinning. Measure the implementation on the target host before setting an SLA:
 1. Isolate hot-path cores in kernel boot args: `isolcpus=2-9 nohz_full=2-9 rcu_nocbs=2-9`.
 2. Bind process memory to the NIC's local NUMA node:
    ```bash
@@ -209,7 +233,7 @@ These host settings may help a future pinned-worker deployment. The current runt
    - Sending a **second** `SIGTERM`/`SIGINT` forces immediate exit (`_Exit(128 + sig)`). Otherwise, `force_exit_timeout_ms` starts a process-level watchdog to bound the drain; it cannot guarantee completion or persistence of queued data.
 2. **State Lost vs. State Recovered on Restart**:
    - **Lost (ephemeral in-memory)**: Current LVC top-of-book snapshot, per-partition ring buffers, and hot-symbol classification counters.
-   - **Preserved**: Static config and entitlements in `.conf`. The bundled runtime has no durable S3 uploader or exchange replay client, so it cannot promise historical persistence or sequence continuity after restart.
+   - **Preserved**: Static config and entitlements in `.conf`. Remote S3 behavior and production exchange replay still require deployment credentials and venue qualification; local integration paths do not certify either service.
 3. **Start the new/rolled-back binary**:
    ```bash
    ./build/md_runtime --config cpp/config/venue_equities.conf

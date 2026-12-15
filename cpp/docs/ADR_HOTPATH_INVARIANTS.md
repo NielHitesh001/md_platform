@@ -3,6 +3,10 @@
 **Status**: Accepted  
 **Scope**: `cpp/include/` C++ market data library design. The runtime does not currently implement the full parallel production architecture described here.
 
+> **Implementation follow-up (2026-12-16):** Runtime configuration now connects
+> the UDP MoldUDP64 replay client and response source. Local loopback recovery
+> passes; production venue access remains deployment-specific.
+
 ---
 
 ## ADR-001: Single-Writer Partitioning & Sequence-Preserving Hot-Symbol Migration
@@ -22,7 +26,7 @@
 
 ## ADR-004: Cold-Path Isolation for S3 Archival, Replay, and Control Plane
 - **Context**: Network I/O (S3 uploads, TCP replay) and operational controls (health checks, graceful drain, entitlement updates) have unbounded latency.
-- **Decision**: S3 uploads can be supplied through `S3ObjectSink` + `IBackoffPolicy` behind `BackgroundUploadAgent` rate limiters; entitlements use `EntitlementsCache`; `ControlPlane` exposes lifecycle and health state. The bundled runtime rejects archival writes and logs replay requests instead of contacting external services.
+- **Decision (original ADR state)**: S3 uploads can be supplied through `S3ObjectSink` + `IBackoffPolicy` behind `BackgroundUploadAgent` rate limiters; entitlements use `EntitlementsCache`; `ControlPlane` exposes lifecycle and health state. The bundled runtime rejected archival writes and logged replay requests instead of contacting external services.
 - **Consequences**: Cloud SDKs and control-plane endpoints can be swapped or extended independently of the core hot path.
 
 ## Runtime Scope and Allocation Evidence

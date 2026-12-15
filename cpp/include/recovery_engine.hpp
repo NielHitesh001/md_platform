@@ -81,6 +81,24 @@ public:
         }
     }
 
+    [[nodiscard]] bool can_clear_stale(std::uint64_t instrument_id,
+                                       std::uint64_t recovered_through_seq) const noexcept {
+        if (venue_stale_.load(std::memory_order_acquire) &&
+            recovered_through_seq < venue_gap_to_seq_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const auto idx = instrument_id % MaxInstruments;
+        for (std::size_t i = 0; i < MaxInstruments; ++i) {
+            const auto& s = states_[(idx + i) % MaxInstruments];
+            if (!s.occupied.load(std::memory_order_acquire)) return true;
+            if (s.instrument_id.load(std::memory_order_relaxed) == instrument_id) {
+                return !s.stale.load(std::memory_order_acquire) ||
+                       recovered_through_seq >= s.gap_to_seq.load(std::memory_order_acquire);
+            }
+        }
+        return true;
+    }
+
     [[nodiscard]] bool clear_stale(std::uint64_t instrument_id,
                                    std::uint64_t recovered_through_seq) noexcept {
         if (venue_stale_.load(std::memory_order_acquire)) {

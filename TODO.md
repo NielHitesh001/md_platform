@@ -1,12 +1,14 @@
 # Future Ideas (TODO)
 
-- ~~Total-return dividend adjustment mode (`include_dividends=True`) in `adjust_prices` using backward ratio adjustment `1 - dividend / prev_close`.~~ Implemented in `marketdata/store/adjustments.py`; invalid or insufficient dividend inputs fail explicitly.
-- ~~SEC EDGAR XBRL adapter for automated `fundamentals` ingestion.~~ Added mapped company-facts ingestion using submissions `acceptanceDateTime`; live timestamp reconciliation against original filing headers remains pending.
-- ~~DuckDB `COPY ... TO ... (FORMAT PARQUET)` partition compaction for large multi-year `prices_daily` histories.~~ Added `marketdata compact-parquet`, which publishes year partitions to a new directory.
-- ~~Exchange-specific trading-hour close timestamps for `prices_daily` point-in-time alignment.~~ Added nullable `session_close`, exchange-calendar derivation for CSV/Tiingo ingestion, and a PIT filter; legacy rows without the field retain the previous rule.
-- ~~Automated `securities` master resolution (ticker/FIGI/ISIN mapping over time).~~ Added an SEC ticker/exchange/CIK snapshot resolver; FIGI/ISIN identifiers and official historical listing dates are not supplied by this directory.
-- ~~Implement a real S3-compatible transport.~~ The libcurl SigV4 transport and Moto tests exist; verification against AWS or another remote service still needs credentials and a bucket.
-- Complete and verify live exchange replay/recovery. A MoldUDP64 request sender exists, but runtime response ingestion and a real venue endpoint are not connected.
-- Implement per-partition runtime worker threads; the current runtime processes feed events on one main thread.
-- Validate FRED initial-release dates against provider vintages. The adapter uses `output_type=4`; provider-vintage credentials are not available in this workspace. Hot-path allocation-counter coverage measures warmed SPSC push/pop, envelope construction, and partition fan-out, not the complete library.
-- ~~Decide whether to rewrite exposed local paths in Git history.~~ Decision: do not rewrite. The committed files are scrubbed, the history contains local path/username context but no credentials, and the repository is public; rewriting shared history would invalidate collaborators' refs without retracting copies already made.
+- ~~Total-return dividend adjustment mode in `adjust_prices`.~~ Implemented with backward dividend factors; invalid or insufficient prior-close inputs fail explicitly.
+- ~~SEC EDGAR XBRL fundamentals ingestion.~~ Mapped company-facts ingestion uses submissions acceptance timestamps; live timestamp comparison against original filing headers remains pending.
+- ~~DuckDB/Parquet partition compaction.~~ `marketdata compact-parquet` publishes year partitions to a new directory.
+- ~~Exchange-specific daily close timestamps.~~ CSV/Tiingo ingestion derives nullable `session_close` values from exchange calendars; point-in-time queries apply close and ingestion-time filters.
+- ~~Automated securities-master resolution.~~ Added current SEC ticker/exchange/CIK lookup; FIGI/ISIN mapping and historical listing dates are outside this source.
+- ~~Implement a real S3-compatible transport.~~ libcurl SigV4 transport and Moto tests pass; a remote AWS or compatible bucket still needs credentials.
+- ~~Per-partition runtime worker threads.~~ Bounded worker queues, configured Linux CPU affinity, migration barriers, and queue-pressure metrics are implemented; hosted Linux sanitizer/affinity checks are pending for this revision.
+- ~~Live MoldUDP64 replay/recovery implementation.~~ Runtime sends UDP re-requests, ingests retransmission datagrams from the same socket, and merges packets before ITCH decoding. The 1,000-message loopback loss test recovered all sequences; a production Nasdaq endpoint/session is not configured.
+- Validate FRED initial-release timestamps against provider vintages. FRED's date-only initial-release semantics still need provider-data comparison; no key is available to the process.
+- Verify SEC acceptance timestamps against original filing headers and run live ingestion; `SEC_USER_AGENT` is not configured.
+- Verify S3 against AWS or a remote compatible store; no dedicated test bucket or credentials are configured.
+- ~~Decide whether to rewrite exposed paths in Git history.~~ Leave the scrubbed shared history unchanged; it contains local path context but no credentials, and rewriting would invalidate refs without retracting public copies.

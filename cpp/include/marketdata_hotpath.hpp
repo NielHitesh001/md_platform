@@ -608,11 +608,12 @@ public:
 
     // Single-writer hot-path step: never drops inside Ticker Plant; returns false only if edge ring is full.
     bool process(CanonicalEnvelope env, std::uint64_t now_ns) noexcept {
-        env.header.partition_seq = ++partition_seq_;
+        env.header.partition_seq =
+            partition_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
         if (!lvc_.upsert(env)) {
             lvc_insert_failures_.fetch_add(1, std::memory_order_relaxed);
         }
-        ++metrics_.events_processed;
+        events_processed_.fetch_add(1, std::memory_order_relaxed);
 
         if (now_ns >= env.header.ingest_ts_ns) {
             latency_hist_.record(now_ns - env.header.ingest_ts_ns);
@@ -620,20 +621,20 @@ public:
 
         // Archival path is non-blocking; if archive ring is saturated, background agent must drain faster.
         if (!archive_ring_.try_push(env)) {
-            ++metrics_.archive_push_failures;
+            archive_push_failures_.fetch_add(1, std::memory_order_relaxed);
         }
         const double arch_fill = archive_ring_.fill_ratio();
-        if (arch_fill > metrics_.archive_high_watermark) {
-            metrics_.archive_high_watermark = arch_fill;
+        if (arch_fill > archive_high_watermark_.load(std::memory_order_relaxed)) {
+            archive_high_watermark_.store(arch_fill, std::memory_order_relaxed);
         }
 
         const bool dist_ok = dist_ring_.try_push(env);
         if (!dist_ok) {
-            ++metrics_.dist_push_failures;
+            dist_push_failures_.fetch_add(1, std::memory_order_relaxed);
         }
         const double dist_fill = dist_ring_.fill_ratio();
-        if (dist_fill > metrics_.dist_high_watermark) {
-            metrics_.dist_high_watermark = dist_fill;
+        if (dist_fill > dist_high_watermark_.load(std::memory_order_relaxed)) {
+            dist_high_watermark_.store(dist_fill, std::memory_order_relaxed);
         }
         return dist_ok;
     }
@@ -654,9 +655,19 @@ public:
         return lvc_.restore_snapshot(env, book);
     }
 
-    [[nodiscard]] std::uint64_t partition_seq() const noexcept { return partition_seq_; }
+    [[nodiscard]] std::uint64_t partition_seq() const noexcept {
+        return partition_seq_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] const LatencyHistogram& latency_histogram() const noexcept { return latency_hist_; }
-    [[nodiscard]] const PartitionFanoutMetrics& fanout_metrics() const noexcept { return metrics_; }
+    [[nodiscard]] PartitionFanoutMetrics fanout_metrics() const noexcept {
+        return {
+            .events_processed = events_processed_.load(std::memory_order_relaxed),
+            .dist_push_failures = dist_push_failures_.load(std::memory_order_relaxed),
+            .archive_push_failures = archive_push_failures_.load(std::memory_order_relaxed),
+            .dist_high_watermark = dist_high_watermark_.load(std::memory_order_relaxed),
+            .archive_high_watermark = archive_high_watermark_.load(std::memory_order_relaxed),
+        };
+    }
     [[nodiscard]] std::uint64_t lvc_insert_failures() const noexcept {
         return lvc_insert_failures_.load(std::memory_order_relaxed);
     }
@@ -664,10 +675,14 @@ public:
 
 private:
     std::size_t partition_id_;
-    std::uint64_t partition_seq_{0};
+    std::atomic<std::uint64_t> partition_seq_{0};
     LatestValueCache<MaxInstruments, DepthLevels> lvc_{};
     LatencyHistogram latency_hist_{};
-    PartitionFanoutMetrics metrics_{};
+    std::atomic<std::uint64_t> events_processed_{0};
+    std::atomic<std::uint64_t> dist_push_failures_{0};
+    std::atomic<std::uint64_t> archive_push_failures_{0};
+    std::atomic<double> dist_high_watermark_{0.0};
+    std::atomic<double> archive_high_watermark_{0.0};
     std::atomic<std::uint64_t> lvc_insert_failures_{0};
     SpscRingBuffer<CanonicalEnvelope, RingCap>& dist_ring_;
     SpscRingBuffer<CanonicalEnvelope, RingCap>& archive_ring_;

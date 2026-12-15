@@ -40,6 +40,7 @@ enum class ConfigError : std::uint8_t {
     NumaNodeMismatch = 18,
     InvalidSyntax = 19,
     InvalidTimeout = 20,
+    InvalidReplayEndpoint = 21,
 };
 
 [[nodiscard]] constexpr std::string_view config_error_to_string(ConfigError err) noexcept {
@@ -86,6 +87,8 @@ enum class ConfigError : std::uint8_t {
             return "invalid configuration syntax or value";
         case ConfigError::InvalidTimeout:
             return "force_exit_timeout_ms must be in [1, INT64_MAX]";
+        case ConfigError::InvalidReplayEndpoint:
+            return "replay_port requires feed_port, replay_server_ip, and replay_session of at most 10 bytes";
     }
     return "unknown configuration error";
 }
@@ -133,6 +136,9 @@ struct PlatformConfig {
     std::array<char, 64> feed_multicast_group{};
     std::array<char, 64> feed_allowed_source_ip{};
     int feed_rcvbuf_bytes{262144};
+    std::array<char, 64> replay_server_ip{};
+    std::uint16_t replay_port{0};
+    std::array<char, 11> replay_session{'N', 'A', 'S', 'D', 'A', 'Q', 'T', 'E', 'S', 'T', '\0'};
     std::array<char, 16> log_level{'i', 'n', 'f', 'o', '\0'};
     std::uint64_t force_exit_timeout_ms{5000};
 
@@ -179,6 +185,10 @@ struct PlatformConfig {
         if (force_exit_timeout_ms == 0 ||
             force_exit_timeout_ms > static_cast<std::uint64_t>(INT64_MAX)) {
             return fail(ConfigError::InvalidTimeout);
+        }
+        if (replay_port > 0 &&
+            (feed_port == 0 || replay_server_ip[0] == '\0' || replay_session[0] == '\0')) {
+            return fail(ConfigError::InvalidReplayEndpoint);
         }
         if (shared_partitions == 0 || fast_lane_partitions == 0) {
             return fail(ConfigError::InvalidPartitionCount);
@@ -418,6 +428,12 @@ template <std::size_t MaxInitialEntitlements, std::size_t ErrBufSize = 256>
             if (!detail::copy_cstr(cfg.feed_allowed_source_ip, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "feed_rcvbuf_bytes") {
             if (!detail::parse_int(val, cfg.feed_rcvbuf_bytes)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
+        } else if (key == "replay_server_ip") {
+            if (!detail::copy_cstr(cfg.replay_server_ip, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
+        } else if (key == "replay_port") {
+            if (!detail::parse_int(val, cfg.replay_port)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
+        } else if (key == "replay_session") {
+            if (!detail::copy_cstr(cfg.replay_session, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "log_level") {
             if (!detail::copy_cstr(cfg.log_level, val)) return fail_line(ConfigError::InvalidSyntax, line_no, key);
         } else if (key == "force_exit_timeout_ms") {

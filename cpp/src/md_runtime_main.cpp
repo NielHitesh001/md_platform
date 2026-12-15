@@ -11,6 +11,7 @@
 #include "shutdown_deadline.hpp"
 
 #include <atomic>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -101,19 +102,6 @@ private:
     std::atomic<std::uint64_t> equity_seq_sum_{0};
     std::atomic<std::uint64_t> equity_seq_xor_{0};
     std::atomic<std::uint64_t> gap_count_{0};
-};
-
-class LoggingReplayClient final : public md::recovery::IReplayClient {
-public:
-    bool request_replay(const md::recovery::ReplayRequest& req) noexcept override {
-        std::fprintf(stderr,
-                     "[WARN] Replay requested: venue=%u instrument=%llu from_seq=%llu to_seq=%llu\n",
-                     req.venue_id,
-                     static_cast<unsigned long long>(req.instrument_id),
-                     static_cast<unsigned long long>(req.from_seq),
-                     static_cast<unsigned long long>(req.to_seq));
-        return true;
-    }
 };
 
 constexpr std::string_view kDefaultConfig = R"(
@@ -234,6 +222,7 @@ void print_usage(const char* argv0) {
         << "  --feed-port <port>              UDP MoldUDP64 feed port (0=standby/no UDP socket)\n"
         << "  --feed-mcast <group>            Optional multicast group IP to join\n"
         << "  --feed-rcvbuf <bytes>           SO_RCVBUF size in bytes (default: 262144)\n"
+        << "  Set replay_server_ip, replay_port, and replay_session in config to enable UDP retransmission\n"
         << "  --replay-file <path>            Replay recorded MoldUDP64 capture file (4B BE len + pkt)\n"
         << "  --replay-speed <factor>         Timestamped capture playback speed (default: 1.0)\n"
         << "  Replay capture: MDREC1 header + [8B BE timestamp_ns][4B BE length][packet];\n"
@@ -467,7 +456,18 @@ int main(int argc, char** argv) {
                                      : cfg.s3_config.enabled
                                          ? static_cast<md::archive::IObjectSink&>(live_s3_sink)
                                          : static_cast<md::archive::IObjectSink&>(unavailable_s3_sink);
-    LoggingReplayClient replay_client;
+    md::ingest::UdpMoldReplayClient replay_client;
+    if (cfg.replay_port > 0 &&
+        !replay_client.connect_udp(cfg.replay_server_ip.data(), cfg.replay_port,
+                                   cfg.replay_session.data())) {
+        std::cerr << "[ERROR] Could not open UDP replay socket for "
+                  << cfg.replay_server_ip.data() << ":" << cfg.replay_port << "\n";
+        return 3;
+    }
+    if (cfg.feed_port > 0 && cfg.replay_port == 0 && log_lvl <= LogLevel::Warn) {
+        std::cerr << "[WARN] Live UDP feed has no replay_server_ip/replay_port configured; "
+                     "sequence gaps cannot be retransmitted\n";
+    }
 
     auto platform = std::make_unique<PlatformT>(
         sink,
@@ -485,8 +485,15 @@ int main(int argc, char** argv) {
                   << static_cast<int>(deploy_res.error) << "): " << deploy_res.message << "\n";
         return 3;
     }
-    // Construct the watchdog before pinning the feed/main thread so its thread
-    // inherits the process's unrestricted affinity mask.
+    std::array<std::int32_t, PlatformT::kTotalPartitions> worker_cores{};
+    for (std::size_t pid = 0; pid < worker_cores.size(); ++pid) {
+        worker_cores[pid] = cfg.effective_partition_cpu(pid);
+    }
+    if (!platform->start_partition_workers(worker_cores)) {
+        std::cerr << "[ERROR] Failed to start or pin all partition worker threads\n";
+        return 3;
+    }
+    // The feed/main thread remains unpinned; the watchdog inherits its unrestricted mask.
     md::runtime::ShutdownDeadline shutdown_deadline(
         std::chrono::milliseconds(cfg.force_exit_timeout_ms));
 
@@ -541,18 +548,6 @@ int main(int argc, char** argv) {
         active_http_port = http_srv.bound_port();
     }
 
-#if defined(__linux__)
-    const auto requested_cpu = cfg.effective_partition_cpu(0);
-    if (requested_cpu >= 0) {
-        const int affinity_error = md::platform::apply_current_thread_cpu_affinity(requested_cpu);
-        if (affinity_error != 0) {
-            std::cerr << "[ERROR] Failed to apply Linux runtime-thread CPU affinity to CPU "
-                      << requested_cpu << ": " << std::strerror(affinity_error) << "\n";
-            return 3;
-        }
-    }
-#endif
-
     if (log_lvl <= LogLevel::Info) {
         std::cout << "[INFO] === MarketDataPlatform Runtime Startup ===\n"
                   << "[INFO] version=" << md::version::kLibraryVersion
@@ -563,8 +558,9 @@ int main(int argc, char** argv) {
                   << cfg.fast_lane_partitions << "F"
                   << " host_cores=" << avail_cores
                   << " nic_numa=" << nic_numa << "\n";
-        std::cout << "[INFO] replay=recorded-file-only tcp_exchange_replay=not-live"
-                     " per_partition_workers=not-implemented\n";
+        std::cout << "[INFO] replay=recorded-file"
+                  << (cfg.replay_port > 0 ? " + live-moldudp64" : " only; live-replay-disabled")
+                  << " per_partition_workers=enabled\n";
         for (std::size_t p = 0; p < pinning.applied_count(); ++p) {
             const auto& sp = pinning.applied(p);
             std::cout << "[INFO] pinning partition=" << p
@@ -584,6 +580,10 @@ int main(int argc, char** argv) {
                       << " rcvbuf_effective=" << udp_rx->effective_rcvbuf_bytes() << "\n";
         } else {
             std::cout << "[INFO] udp_feed=standby\n";
+        }
+        if (cfg.replay_port > 0) {
+            std::cout << "[INFO] udp_replay=" << cfg.replay_server_ip.data() << ":"
+                      << cfg.replay_port << " session=" << cfg.replay_session.data() << "\n";
         }
         std::cout.flush();
     }
@@ -667,6 +667,7 @@ int main(int argc, char** argv) {
     }
 
     if (print_metrics) {
+        platform->wait_for_partition_workers_idle();
         md::control::PrometheusTextExporter<8192> prom(cfg.venue_id, /*emit_type_headers=*/true);
         md::control::TelemetryExporter::export_snapshot(*platform, prom);
         std::cout << prom.view();
@@ -679,39 +680,42 @@ int main(int argc, char** argv) {
                     std::chrono::steady_clock::now().time_since_epoch())
                     .count());
             platform->poll_archival(loop_now_ns);
+            for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
+                platform->poll_distribution(
+                    p, loop_now_ns,
+                    [](const md::hotpath::CanonicalEnvelope&) noexcept {});
+            }
+            ingestor->poll_pending_mold_packets(loop_now_ns, *itch);
             platform->poll_pending_reorder(loop_now_ns);
             (void)platform->poll_recovery_updates();
             unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
                                    std::memory_order_release);
             if (cfg.feed_port > 0) {
-                if (udp_rx->wait_readable(100)) {
+                if (udp_rx->wait_readable(1)) {
                     const auto now_ns = static_cast<std::uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count());
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
                     (void)ingestor->poll_moldudp64_batch(64, *itch, now_ns);
                     ingestor->sync_udp_stats(*udp_rx);
-                    platform->poll_archival(now_ns);
-                    const auto dist_now_ns = static_cast<std::uint64_t>(
+                }
+                if (cfg.replay_port > 0) {
+                    const auto replay_now_ns = static_cast<std::uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count());
-                    for (std::size_t p = 0; p < PlatformT::kTotalPartitions; ++p) {
-                        platform->poll_distribution(
-                            p, dist_now_ns,
-                            [](const md::hotpath::CanonicalEnvelope&) noexcept {});
-                    }
-                    unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
-                                           std::memory_order_release);
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+                    (void)ingestor->poll_moldudp64_batch(
+                        replay_client, 64, *itch, replay_now_ns, /*replay_source=*/true);
+                    ingestor->poll_pending_mold_packets(replay_now_ns, *itch);
                 }
             } else if (g_sig_pipe[0] >= 0) {
                 pollfd pfd{};
                 pfd.fd = g_sig_pipe[0];
                 pfd.events = POLLIN;
-                (void)::poll(&pfd, 1, 200);
+                (void)::poll(&pfd, 1, 10);
             } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
+            unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
+                                   std::memory_order_release);
         }
         if (log_lvl <= LogLevel::Info) {
             std::cout << "[INFO] Shutdown signal (" << g_last_signal.load(std::memory_order_acquire)
@@ -722,11 +726,15 @@ int main(int argc, char** argv) {
 
     udp_rx->request_stop();
     shutdown_deadline.arm();
+    const auto shutdown_now_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    const auto final_reorder_ns = shutdown_now_ns +
+        md::ingest::LiveFeedIngestor<PlatformT>::kMoldReplayHoldNs + 200'000ULL;
+    (void)ingestor->poll_pending_mold_packets(final_reorder_ns, *itch);
+    platform->poll_pending_reorder(final_reorder_ns);
     const auto drain = platform->graceful_shutdown_drain(
-        static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count()),
+        final_reorder_ns,
         [](const md::hotpath::CanonicalEnvelope&) noexcept {},
         [](const md::hotpath::CanonicalEnvelope&) noexcept {});
     http_srv.stop();

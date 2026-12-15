@@ -1,5 +1,10 @@
 # ADR: Milestone A Runtime Decisions
 
+> **Implementation follow-up (2026-12-16):** Per-partition bounded worker
+> queues and Linux affinity are now implemented. The decision notes below
+> record the original Milestone A state; hosted sanitizer checks are being
+> rerun for this follow-up.
+
 - **Status**: Historical decision record (Milestone A, `v1.0.0` / Contract `v1.0`); not current release qualification.
 - **Context**: `md_platform` must ship as a standalone, dependency-free C++20 runtime binary (`md_runtime`) with deterministic startup validation, health/metrics endpoints, and clean signal-driven shutdown while preserving all `v1.0` hot-path invariants and zero third-party runtime dependencies.
 

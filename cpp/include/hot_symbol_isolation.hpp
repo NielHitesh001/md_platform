@@ -134,12 +134,18 @@ public:
     bool begin_migration(std::uint64_t instrument_id,
                          std::uint32_t fast_lane_partition,
                          std::uint64_t cutoff_venue_seq) noexcept {
-        const auto old_p = static_cast<std::uint32_t>(route_partition(instrument_id, num_shared_));
         const auto idx = instrument_id % MaxOverrides;
         for (std::size_t i = 0; i < MaxOverrides; ++i) {
             auto& s = overrides_[(idx + i) % MaxOverrides];
             if (!s.occupied.load(std::memory_order_acquire) || s.instrument_id == instrument_id) {
                 const bool was_occupied = s.occupied.load(std::memory_order_relaxed);
+                auto old_p = static_cast<std::uint32_t>(route_partition(instrument_id, num_shared_));
+                if (was_occupied) {
+                    const auto state = s.state.load(std::memory_order_acquire);
+                    if (state == RouteState::Migrating) return false;
+                    if (state == RouteState::FastLane) old_p = s.fast_lane_partition;
+                }
+                if (old_p == fast_lane_partition) return false;
                 s.instrument_id = instrument_id;
                 s.old_partition = old_p;
                 s.fast_lane_partition = fast_lane_partition;

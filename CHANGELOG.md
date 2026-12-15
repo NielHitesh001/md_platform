@@ -11,12 +11,14 @@ All notable changes to `md_platform` / `md_runtime` are documented in this file.
 - Corrected the canonical header byte-size comment and the Python package version to match platform version 1.0.0.
 - Made release gzip metadata deterministic and corrected performance/allocation/archival language where evidence was absent or runtime behavior used a no-op transport.
 - Added point-in-time, FRED release fallback, and corporate-action edge case coverage, plus sanitizer CI jobs and repository security/contribution guidance.
-- Enforced `force_exit_timeout_ms` with a process watchdog (timeout exit code 6), measured allocation-free warmed ring/envelope/fan-out paths, applied Linux runtime-thread CPU affinity when requested, and disclosed logging-only exchange replay in the startup banner.
+- Enforced `force_exit_timeout_ms` with a process watchdog (timeout exit code 6), measured warmed ring/envelope/fan-out paths, and added per-partition Linux worker affinity.
 - Added opt-in live-provider smoke tests, clang-tidy configuration/CI, and a macOS C++ CI job alongside Linux sanitizer coverage.
 
 ### Added
 - Added optional total-return dividend adjustment columns, atomic year-partitioned Parquet compaction, SEC company-facts ingestion with submission acceptance timestamps, and an SEC ticker/exchange/CIK directory resolver.
 - Added exchange-calendar session-close timestamps to newly ingested CSV/Tiingo daily bars and point-in-time filtering against those closes.
+- Added bounded per-partition worker queues, worker-safe migration barriers, queue pressure metrics, and upstream backpressure.
+- Connected runtime MoldUDP64 re-request sending and replay response ingestion. Raw packets are merged by sequence before ITCH decoding; local UDP loopback recovery covers simulated packet loss.
 
 ## [1.0.0] - 2026-12-06 (Contract v1.0, Wire v1)
 

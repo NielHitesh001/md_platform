@@ -1,5 +1,29 @@
 # Market Data Collection Engine — Current Handoff
 
+## Follow-up Update (2026-12-16)
+
+Runtime processing now uses one bounded worker queue and pinned worker thread
+per compiled partition. Queue saturation blocks feed ingress instead of dropping
+the current event, and hot-symbol migration waits for both workers before moving
+the book snapshot.
+
+Live MoldUDP64 recovery is wired through runtime config. Feed and replay
+datagrams are merged at the raw packet layer before ITCH decoding, preserving
+decoder state and book sequence. The local UDP loopback recovery test recovered
+all 1,000 sequences across 9 simulated drops; the worker migration regression
+also passed locally. Runtime endpoint keys are replay_server_ip, replay_port,
+and replay_session.
+
+Hosted Linux affinity, TSan, clang-tidy, and allocator checks passed on the
+previous revision. They must be rerun against these latest worker/replay
+changes before closing the CI item. A production Nasdaq session/re-request
+endpoint, remote S3 test bucket, SEC_USER_AGENT, and FRED provider key are not
+configured in this workspace.
+
+The current work is on the pushed temporary branch
+codex/pending-market-data-ci, based on a checkout that is 11 commits behind
+origin/main. No PR or history rewrite was created.
+
 ## Follow-up Update (2026-12-15)
 
 The Python store now supports optional backward dividend adjustment, DuckDB
@@ -128,11 +152,11 @@ This report records implementation state and verification boundaries. It does no
 
 ## Implemented components
 
-- C++20 feed parsing, sequence-gap tracking, fixed-capacity rings, runtime configuration, health/metrics endpoints, and signal-driven drain code are present in `cpp/`.
-- The regression runner discovers 22 C++ test programs, exercises UDP and replay runtime profiles, and compiles `md_runtime_main.cpp`.
+- C++20 feed parsing, packet-ordered MoldUDP64 recovery, fixed-capacity rings, per-partition workers, runtime configuration, health/metrics endpoints, and signal-driven drain code are present in `cpp/`.
+- The regression runner discovers C++ test programs, exercises UDP and replay runtime profiles, and compiles `md_runtime_main.cpp`.
 - Python adapters, DuckDB/Parquet storage, point-in-time queries, and quality checks are present in `marketdata/`.
 - The runtime has a real S3-compatible SigV4 transport, but has only been tested against local Moto. AWS/remote credentials, AWS IAM policy, and real object-store behavior remain unverified.
-- File replay is implemented. The runtime's recovery client logs replay requests and does not connect to an exchange service.
+- File replay and configurable UDP MoldUDP64 re-request/response ingestion are implemented. Production venue connectivity still needs deployment configuration and validation.
 
 ## Historical evidence
 
@@ -143,4 +167,4 @@ This report records implementation state and verification boundaries. It does no
 
 ## Remaining production work
 
-Remaining work includes validating S3 against AWS or a real compatible service, running Tiingo/FRED requests with valid credentials, and integrating an actual exchange replay/recovery service. Resolve overlapping local and remote Git history before pushing. These limits mean the prototype lifecycle is integrated locally but is not production-qualified.
+Remaining work includes hosted Linux CI on the current revision, provider-vintage and SEC timestamp validation, remote S3 verification, and production venue replay qualification. The platform is not production-qualified.
