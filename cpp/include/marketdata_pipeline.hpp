@@ -7,6 +7,7 @@
 #include "hot_symbol_isolation.hpp"
 #include "marketdata_hotpath.hpp"
 #include "numa_topology.hpp"
+#include "os_affinity.hpp"
 #include "recovery_engine.hpp"
 
 #include <array>
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <semaphore>
 #include <thread>
+#include <type_traits>
 
 namespace md::platform {
 
