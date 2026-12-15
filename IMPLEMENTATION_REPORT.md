@@ -20,9 +20,11 @@ clang-tidy, Python pytest, Ruff, and ShellCheck. The run is
 [49621855308](https://github.com/NielHitesh001/md_platform/actions/runs/49621855308).
 FRED documentation confirms `output_type=4` is initial-release-only and returns
 date-based vintages; `_vintage_end_of_day` uses UTC end-of-day as a conservative
-point-in-time boundary, not an exact publication instant. Live provider-vintage
-comparison still needs `FRED_API_KEY`. A production Nasdaq session/re-request
-endpoint, remote S3 test bucket, and SEC_USER_AGENT are also not configured.
+point-in-time boundary, not an exact publication instant. The opt-in live test
+now compares initial-release rows against point-in-time API responses at the
+same vintage date; it needs `FRED_API_KEY` to run. A production Nasdaq
+session/re-request endpoint, remote S3 test bucket, and SEC_USER_AGENT are also
+not configured.
 
 The current work is on the pushed temporary branch
 codex/pending-market-data-ci, based on a checkout that is 11 commits behind

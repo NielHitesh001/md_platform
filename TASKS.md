@@ -2,14 +2,14 @@
 
 ## Active
 
-- [ ] **Validate live FRED initial-release vintages** - compare adapter dates against ALFRED/provider data; documentation confirms `output_type=4` returns initial-release observations with date-only realtime vintages.
+- [ ] **Run live FRED initial-release vintage comparison** - the opt-in test compares `output_type=4` rows with `output_type=1` point-in-time values at each returned vintage date; documentation confirms initial-release and date-only semantics.
 - [ ] **Audit SEC acceptance timestamps** - compare submissions API values against original filing headers before relying on them as exact point-in-time instants.
 - [ ] **Verify remote S3 transport** - run against a dedicated non-production bucket.
 - [ ] **Validate live Nasdaq replay** - configure an authorized session/re-request endpoint and verify real venue recovery.
 
 ## Waiting On
 
-- [ ] **FRED provider-vintage access** - FRED_API_KEY is not present in this process; initial-release API results identify dates, not intraday publication times.
+- [ ] **FRED provider-vintage access** - `FRED_API_KEY` is absent from the shell and repository settings, so the live comparison test cannot run; FRED supplies vintage dates rather than intraday publication times.
 - [ ] **Remote object-store validation** - needs a non-production test bucket and credentials.
 - [ ] **Venue replay qualification** - the runtime is wired to UDP MoldUDP64 and passes loopback recovery; this deployment has no Nasdaq session, re-request endpoint, or network authorization configured.
 - [ ] **SEC live-ingestion validation** - needs SEC_USER_AGENT with an identifying app name and contact address.
