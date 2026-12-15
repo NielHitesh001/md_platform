@@ -18,14 +18,11 @@ FRED vintage validation requires a key that is absent in this workspace. SEC
 acceptance timestamps also need comparison against original filing headers before
 they are relied on as exact point-in-time instants.
 
-Hosted Linux run `49472704480` passed the C++ build, regression suite, ASan,
-UBSan, OS-affinity checks, allocator-coverage test, and clang-tidy. TSan's C++
-regression programs passed; its later runtime end-to-end check failed because
-an intended UDP traffic test observed one additional packet loss under
-sanitizer load (4,199 packets received; two gap notices). The local paced
-profile now sleeps 1 ms per datagram; that adjustment has not yet been run on hosted Linux. The local
-machine has no running Docker daemon, so Linux validation depends on a future
-hosted workflow run.
+Hosted run [49607732744](https://github.com/NielHitesh001/md_platform/actions/runs/49607732744)
+at `5088b4f` passed the Linux C++ build, regression suite (including OS-affinity
+and allocator-coverage checks), ASan, UBSan, and TSan. Clang-tidy, Python pytest,
+Ruff, and ShellCheck also passed. The earlier TSan packet-count failure was
+resolved by pacing the synthetic UDP profile at 1 ms per datagram.
 
 The Git-history decision is to leave history unchanged: the exposed path was
 scrubbed from current files, contained no credentials, and a rewrite cannot
