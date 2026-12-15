@@ -17,6 +17,7 @@ from marketdata.aggregation import AggregationConfig, aggregate_execution_events
 from marketdata.config import MarketDataConfig
 from marketdata.ingest import ingest_result
 from marketdata.quality import run_quality_checks
+from marketdata.risk import historical_var_backtest, summarize_var_backtest
 from marketdata.store import MarketDataStore
 
 
@@ -151,6 +152,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit with code 1 if any quality issues are found",
     )
 
+    var_p = sub.add_parser(
+        "var-backtest", help="Backtest one-day historical VaR over daily prices"
+    )
+    var_p.add_argument(
+        "--security-ids",
+        required=True,
+        help="Comma-separated security IDs already present in prices_daily",
+    )
+    var_p.add_argument("--confidence", type=float, default=0.95)
+    var_p.add_argument("--lookback", type=int, default=252)
+    var_p.add_argument("--portfolio-value", type=float, default=100_000.0)
+    var_p.add_argument(
+        "--weight",
+        action="append",
+        default=None,
+        metavar="SECURITY_ID=WEIGHT",
+        help="Long-only portfolio weight; repeat once per security (normalized to sum to 1)",
+    )
+    var_p.add_argument("--start", type=date.fromisoformat, default=None)
+    var_p.add_argument("--end", type=date.fromisoformat, default=None)
+
     def add_s3_segment_options(command: argparse.ArgumentParser, *, one_key: bool) -> None:
         command.add_argument("--bucket", required=True)
         command.add_argument("--key" if one_key else "--prefix", required=True)
@@ -256,6 +278,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"  [{issue.rule_name}] {issue.offending_key}: {issue.reason}")
             if args.strict and issues:
                 return 1
+            return 0
+
+        if args.command == "var-backtest":
+            security_ids = [value.strip() for value in args.security_ids.split(",")]
+            weights = None
+            if args.weight:
+                weights = {}
+                for item in args.weight:
+                    if "=" not in item:
+                        parser.error("--weight must use SECURITY_ID=WEIGHT")
+                    security_id, raw_weight = item.split("=", 1)
+                    security_id = security_id.strip()
+                    if not security_id or security_id in weights:
+                        parser.error("--weight security IDs must be non-empty and unique")
+                    try:
+                        weights[security_id] = float(raw_weight)
+                    except ValueError:
+                        parser.error("--weight values must be numbers")
+            backtest = historical_var_backtest(
+                store,
+                security_ids,
+                confidence_level=args.confidence,
+                lookback=args.lookback,
+                portfolio_value=args.portfolio_value,
+                weights=weights,
+                start_date=args.start,
+                end_date=args.end,
+            )
+            print(summarize_var_backtest(backtest))
+            print("Backtest observations:")
+            print(backtest)
             return 0
 
         if args.command in {"process-s3-segment", "recover-s3-prefix"}:

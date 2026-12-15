@@ -93,6 +93,48 @@ FRED observations are fetched by real-time period so revisions are retained.
 Rows previously ingested when the adapter requested initial-release-only
 (`output_type=4`) data must be re-ingested to load later revisions.
 
+### Live FRED/ALFRED point-in-time check
+
+On 2026-12-15, GDP was ingested into a new empty DuckDB database using the
+FRED adapter (`output_type=1`); 3,020 rows were loaded and 245 missing-value
+issues were reported. For the 2023 Q1 observation (`2023-01-01`),
+`as_of(2023-04-27T13:30:00Z)` returned **26,465.865** and
+`as_of(2023-06-29T13:30:00Z)` returned **26,529.774**. Both values match the
+corresponding April 27 and June 29, 2023 vintages from ALFRED's public GDP
+archive CSV ([ALFRED GDP vintages](https://alfred.stlouisfed.org/series/downloaddata?seid=GDP)).
+The ALFRED comparison confirms vintage dates and values; it does not verify
+the exact intraday publication time. FRED's release-date mapping uses 13:30
+UTC when a matching release date is available, so intraday availability still
+needs a provider timestamp source.
+
+## Historical Value at Risk
+
+`marketdata var-backtest` computes a one-day historical VaR forecast and
+realized breach series from aligned daily prices already in `prices_daily`.
+It defaults to an equal-weight, long-only portfolio, a 95% confidence level,
+a 252-session lookback, and a $100,000 portfolio value. Supplied weights are
+normalized to sum to one. Prices use `adj_close` when populated and otherwise
+`close`; the portfolio is rebalanced to its weights each session. The VaR
+quantile uses trailing daily losses (gains contribute zero loss), with linear
+interpolation. A breach is a realized loss strictly greater than that day's
+forecast. This first version uses the store's current price rows; historical
+vendor corrections can change a rerun, and the backtest is not point-in-time
+with respect to price revisions.
+
+```bash
+uv run marketdata --db data/marketdata.duckdb var-backtest \
+  --security-ids AAPL,MSFT,NVDA --confidence 0.95 --lookback 252 \
+  --portfolio-value 100000
+
+# Optional weights; one --weight per security, normalized by the command
+uv run marketdata --db data/marketdata.duckdb var-backtest \
+  --security-ids AAPL,MSFT --weight AAPL=0.6 --weight MSFT=0.4
+```
+
+The command prints the observation-level forecasts and a summary with the
+number and rate of breaches. It requires at least `lookback + 2` dates on which
+all requested securities have prices.
+
 ## Why Polars
 
 This project uses **Polars** instead of pandas for data transformations because it provides strict column types/schemas, avoids implicit index alignment bugs, and interoperates with DuckDB and Parquet via Apache Arrow. (`pandas_market_calendars` outputs are converted directly to Python `date` sets.)
