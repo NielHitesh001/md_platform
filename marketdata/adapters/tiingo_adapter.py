@@ -5,7 +5,6 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
-from datetime import time as dt_time
 from typing import Any
 from urllib.parse import quote
 
@@ -15,6 +14,7 @@ import polars as pl
 from marketdata.adapters.base import AdapterResult, BaseAdapter, QualityIssue, ValidationReport
 from marketdata.adapters.http import get_with_retry
 from marketdata.config import MarketDataConfig
+from marketdata.exchange_calendars import session_close_utc
 
 PRICES_SCHEMA: dict[str, pl.DataType] = {
     "security_id": pl.Utf8,
@@ -27,6 +27,7 @@ PRICES_SCHEMA: dict[str, pl.DataType] = {
     "adj_close": pl.Float64,
     "source": pl.Utf8,
     "ingested_at": pl.Datetime("us", "UTC"),
+    "session_close": pl.Datetime("us", "UTC"),
 }
 
 
@@ -54,6 +55,7 @@ class TiingoAdapter(BaseAdapter):
         end_date: date,
         page_size: int = 500,
         security_id_map: dict[str, str] | None = None,
+        exchange_map: dict[str, str] | None = None,
         ingested_at: datetime | None = None,
         max_pages: int = 1000,
     ) -> AdapterResult:
@@ -118,9 +120,11 @@ class TiingoAdapter(BaseAdapter):
                             bar_date = datetime.fromisoformat(
                                 str(item["date"]).replace("Z", "+00:00")
                             ).date()
-                            available_at = explicit_ingested_at or datetime.combine(
-                                bar_date, dt_time(23, 59, 59, 999999), tzinfo=UTC
+                            close_at = session_close_utc(
+                                (exchange_map or {}).get(sec_id, self.config.default_exchange),
+                                bar_date,
                             )
+                            available_at = explicit_ingested_at or close_at
                             rows.append(
                                 {
                                     "security_id": sec_id,
@@ -137,6 +141,7 @@ class TiingoAdapter(BaseAdapter):
                                     ),
                                     "source": self.source_name,
                                     "ingested_at": available_at,
+                                    "session_close": close_at,
                                 }
                             )
                         except (KeyError, TypeError, ValueError) as exc:

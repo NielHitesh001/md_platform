@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import csv
 from datetime import UTC, date, datetime
-from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
 from marketdata.adapters.base import AdapterResult, BaseAdapter, QualityIssue, ValidationReport
+from marketdata.config import MarketDataConfig
+from marketdata.exchange_calendars import session_close_utc
 
 CSV_TABLE_SPECS: dict[str, dict[str, Any]] = {
     "prices_daily": {
@@ -27,6 +28,7 @@ CSV_TABLE_SPECS: dict[str, dict[str, Any]] = {
             "adj_close": pl.Float64,
             "source": pl.Utf8,
             "ingested_at": pl.Datetime("us", "UTC"),
+            "session_close": pl.Datetime("us", "UTC"),
         },
     },
     "macro_series": {
@@ -86,6 +88,9 @@ class CsvAdapter(BaseAdapter):
 
     source_name = "csv"
 
+    def __init__(self, config: MarketDataConfig | None = None) -> None:
+        self.config = config or MarketDataConfig()
+
     def fetch(
         self,
         csv_path: Path | str,
@@ -93,6 +98,7 @@ class CsvAdapter(BaseAdapter):
         table_name: str = "prices_daily",
         source_label: str | None = None,
         ingested_at: datetime | None = None,
+        exchange_map: dict[str, str] | None = None,
     ) -> AdapterResult:
         """Read and validate a CSV file, returning canonical rows and a validation report."""
         if table_name not in CSV_TABLE_SPECS:
@@ -127,7 +133,9 @@ class CsvAdapter(BaseAdapter):
             for idx, raw in enumerate(reader, start=2):
                 rows_read += 1
                 try:
-                    parsed = self._parse_row(table_name, raw, source, now_utc)
+                    parsed = self._parse_row(
+                        table_name, raw, source, now_utc, exchange_map=exchange_map
+                    )
                     valid_rows.append(parsed)
                 except ValueError as exc:
                     key_parts = [str(raw.get(k, "")).strip() or f"row:{idx}" for k in key_cols]
@@ -165,6 +173,8 @@ class CsvAdapter(BaseAdapter):
         raw: dict[str, str | None],
         default_source: str,
         ingested_at: datetime | None,
+        *,
+        exchange_map: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         def req(col: str) -> str:
             val = raw.get(col)
@@ -177,11 +187,14 @@ class CsvAdapter(BaseAdapter):
         if table_name == "prices_daily":
             adj_raw = (raw.get("adj_close") or "").strip()
             bar_date = _parse_date(req("date"))
-            available_at = ingested_at or datetime.combine(
-                bar_date, dt_time(23, 59, 59, 999999), tzinfo=UTC
+            security_id = req("security_id")
+            close_at = session_close_utc(
+                (exchange_map or {}).get(security_id, self.config.default_exchange),
+                bar_date,
             )
+            available_at = ingested_at or close_at
             return {
-                "security_id": req("security_id"),
+                "security_id": security_id,
                 "date": bar_date,
                 "open": _parse_float(req("open")),
                 "high": _parse_float(req("high")),
@@ -191,6 +204,7 @@ class CsvAdapter(BaseAdapter):
                 "adj_close": _parse_float(adj_raw) if adj_raw else None,
                 "source": row_source,
                 "ingested_at": available_at,
+                "session_close": close_at,
             }
         if table_name == "macro_series":
             return {

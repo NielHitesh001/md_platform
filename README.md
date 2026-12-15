@@ -81,7 +81,7 @@ To run the service in the foreground, start it separately; it keeps running unti
 
 ## Python Analytical Store (`marketdata`)
 
-A local, single-machine market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic. Tests cover selected as-of restatement, date-boundary, split-adjustment, and idempotence cases. FRED release timestamps use a heuristic fallback that has not been checked against provider vintage data; these tests do not establish provider-level point-in-time correctness.
+A local, single-machine market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic. It includes point-in-time queries, split and optional dividend price adjustments, SEC company-facts ingestion, and a current SEC listing resolver. FRED initial-release timestamps still need comparison against provider vintage data.
 
 ## Why Polars
 
@@ -98,6 +98,7 @@ Set API keys via environment variables when using live HTTP adapters. HTTP failu
 ```bash
 export TIINGO_API_KEY="your-tiingo-key"
 export FRED_API_KEY="your-fred-key"
+export SEC_USER_AGENT="Market Data Collection Engine contact=you@example.com"
 ```
 
 Live-provider smoke tests are opt-in and use only credentials already exported in the environment: run `uv run pytest -m integration`. Without `TIINGO_API_KEY` or `FRED_API_KEY`, the corresponding test is skipped. The default test run never makes these provider calls.
@@ -108,13 +109,19 @@ Live-provider smoke tests are opt-in and use only credentials already exported i
 # Initialize DuckDB tables
 uv run marketdata init
 
-# Ingest from CSV, Tiingo, or FRED
+# Ingest from CSV, Tiingo, FRED, or SEC
 uv run marketdata ingest --source csv --file tests/fixtures/prices_sample.csv
 uv run marketdata ingest --source tiingo --tickers AAPL,MSFT --start 2024-01-02 --end 2024-01-31
 uv run marketdata ingest --source fred --series CPIAUCSL,GDP
+uv run marketdata resolve-securities
+uv run marketdata ingest --source sec --tickers AAPL,MSFT \
+  --metrics revenue=us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax:USD
 
 # Run data quality checks (writes failures to quality_log)
 uv run marketdata validate
+
+# Compact the current daily-price table into year-partitioned Parquet files
+uv run marketdata compact-parquet --output-dir data/parquet/compacted/prices_daily
 ```
 
 ### Simple Desktop GUI
@@ -147,11 +154,22 @@ uv run ruff check .
    - `fundamentals`: returns only rows with `filed_at <= ts`, selecting the latest filing per `(security_id, period_end, metric)` to support restatements without lookahead bias.
    - `macro_series`: returns only rows with `released_at <= ts`, selecting the latest release per `(series_id, observation_date)`.
    - `index_membership` / `securities`: filters by `start_date <= ts.date() <= end_date` (or `valid_from` / `valid_to`, where `NULL` means open-ended).
-   - `prices_daily`: filters by `date <= ts.date()` and `ingested_at <= ts`.
-3. **Heuristic FRED release timestamps**: When FRED `/release/dates` provides dates, observations are matched to the earliest date on or after `observation_date` (at `13:30:00Z`). Otherwise `realtime_start` (or `observation_date`) at `23:59:59Z` is used. These fallback rules are tested as implemented but are not verified against actual FRED vintage availability; they can still create lookahead risk.
-4. **Raw prices vs. adjustments**: `prices_daily` stores raw OHLCV bars. `corporate_actions` stores splits (`value = new_shares / old_shares`, e.g. `4.0` for a 4-for-1 split), dividends, and mergers. Use `adjust_prices(prices_df, actions_df)` to derive split-adjusted prices.
+   - `prices_daily`: filters by `date <= ts.date()`, `session_close <= ts` when present, and `ingested_at <= ts`. New CSV and Tiingo bars derive session closes from the configured exchange calendar or a per-security exchange map; legacy rows without `session_close` retain the prior date/ingestion-time rule.
+3. **FRED release timestamps**: The adapter requests FRED output type 4 (initial releases) and uses its `realtime_start` vintage date at `23:59:59Z`. This avoids assigning a revision to the initial release, but FRED returns a date rather than an intraday publication time. Comparison against ALFRED/provider vintage data is still pending, so this is a conservative date-level point-in-time rule.
+4. **Raw prices vs. adjustments**: `prices_daily` stores raw OHLCV bars. `corporate_actions` stores splits (`value = new_shares / old_shares`, e.g. `4.0` for a 4-for-1 split), dividends, and mergers. Use `adjust_prices(prices_df, actions_df)` for split-adjusted prices; pass `include_dividends=True` to also derive `total_return_adj_*` columns using backward dividend factors. Dividend adjustment requires a previous close in the supplied price history for every included dividend action.
 5. **No silent drops**: Invalid rows during adapter parsing or `validate` checks are logged to `quality_log` with `table_name`, `rule_name`, `offending_key`, `reason`, and `logged_at`.
 6. **Idempotent ingestion**: Loaders deduplicate by primary key and perform transactional `DELETE + INSERT` upserts so rerunning the same load produces the same database state.
+
+SEC ingestion uses the public company ticker/exchange directory, company-facts API,
+and submissions API. Set `SEC_USER_AGENT` to an identifying application name and
+contact address. `resolve-securities` refreshes the full current directory and
+closes previously current SEC-derived mappings absent from that snapshot. SEC
+company facts require explicit metric-to-taxonomy mappings; specify units when a
+concept reports multiple units. Facts lacking an exact submission acceptance
+timestamp are logged and skipped. The adapter currently consumes the submissions
+API's `acceptanceDateTime` as provided; it has not yet been reconciled against
+original filing headers for live issuer samples. Generated `CIK...:TICKER`
+security IDs are local listing keys, not SEC-issued share-class identifiers.
 
 ## CSV Column Format
 
@@ -161,7 +179,7 @@ uv run ruff check .
 security_id,date,open,high,low,close,volume
 ```
 
-Optional columns: `adj_close`, `source`. It also supports `macro_series`, `fundamentals`, and `corporate_actions` via `--table`.
+Optional columns: `adj_close`, `source`. For daily prices, the adapter derives `session_close` from the configured market calendar (or a supplied per-security calendar map), and uses that close as the default availability timestamp. It also supports `macro_series`, `fundamentals`, and `corporate_actions` via `--table`.
 
 ## How to Add a New Adapter
 

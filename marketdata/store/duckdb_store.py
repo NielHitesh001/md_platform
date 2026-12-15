@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +12,7 @@ import polars as pl
 
 from marketdata.config import MarketDataConfig
 from marketdata.schema import ALL_TABLES, CORE_TABLE_DDL
+from marketdata.store.parquet_cache import compact_prices_daily
 from marketdata.store.pit import PointInTimeTable
 from marketdata.store.pit import as_of as pit_as_of
 
@@ -53,6 +54,12 @@ class MarketDataStore:
         self.conn.execute(
             "ALTER TABLE marketdata_events ADD COLUMN IF NOT EXISTS byte_order UTINYINT DEFAULT 1"
         )
+        self.conn.execute(
+            "ALTER TABLE prices_daily ADD COLUMN IF NOT EXISTS session_close TIMESTAMPTZ"
+        )
+        self.conn.execute(
+            "ALTER TABLE prices_daily_history ADD COLUMN IF NOT EXISTS session_close TIMESTAMPTZ"
+        )
         self._migrate_prices_daily_history()
 
     def _migrate_prices_daily_history(self) -> None:
@@ -60,10 +67,11 @@ class MarketDataStore:
         self.conn.execute(
             """
             INSERT INTO prices_daily_history (
-                security_id, date, open, high, low, close, volume, adj_close, source, ingested_at
+                security_id, date, open, high, low, close, volume, adj_close, source,
+                ingested_at, session_close
             )
             SELECT p.security_id, p.date, p.open, p.high, p.low, p.close,
-                   p.volume, p.adj_close, p.source, p.ingested_at
+                   p.volume, p.adj_close, p.source, p.ingested_at, p.session_close
             FROM prices_daily p
             LEFT JOIN prices_daily_history h
               ON p.security_id = h.security_id
@@ -109,6 +117,17 @@ class MarketDataStore:
         cols = [
             row[1] for row in self.conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()
         ]
+        for column in cols:
+            if column not in deduped.columns:
+                if (
+                    table_name in {"prices_daily", "prices_daily_history"}
+                    and column == "session_close"
+                ):
+                    deduped = deduped.with_columns(
+                        pl.lit(None, dtype=pl.Datetime("us", "UTC")).alias(column)
+                    )
+                else:
+                    raise ValueError(f"Missing required column '{column}' for table {table_name}")
         ordered = deduped.select(cols)
 
         view_name = f"_staging_{table_name}"
@@ -143,6 +162,78 @@ class MarketDataStore:
 
         return ordered.height
 
+    def upsert_security_master_snapshot(
+        self,
+        df: pl.DataFrame,
+        *,
+        close_missing: bool = False,
+    ) -> int:
+        """Apply a current SEC listing snapshot while retaining first-seen dates.
+
+        A full refresh can close SEC-derived rows absent from the new snapshot.
+        Partial ticker refreshes leave unrelated listings untouched.
+        """
+        if df.is_empty():
+            raise ValueError("refusing to apply an empty SEC security-master snapshot")
+        required = [
+            "security_id", "ticker", "exchange", "currency", "figi_or_isin",
+            "valid_from", "valid_to",
+        ]
+        incoming = df.select(required).unique(subset=["security_id"], keep="last")
+        if incoming.filter(~pl.col("security_id").str.starts_with("CIK")).height:
+            raise ValueError("SEC security IDs must use the CIK-prefixed namespace")
+        snapshot_date = incoming["valid_from"].max()
+        if snapshot_date is None:
+            raise ValueError("SEC snapshot is missing its observation date")
+        view_name = "_staging_sec_securities"
+        self.conn.register(view_name, incoming.to_arrow())
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            if close_missing:
+                self.conn.execute(
+                    f"""
+                    UPDATE securities AS current_row
+                    SET valid_to = ?
+                    WHERE current_row.security_id LIKE 'CIK%'
+                      AND current_row.valid_to IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM {view_name} AS incoming
+                          WHERE incoming.security_id = current_row.security_id
+                      )
+                    """,
+                    [snapshot_date - timedelta(days=1)],
+                )
+            self.conn.execute(
+                f"""
+                UPDATE securities AS current_row
+                SET ticker = incoming.ticker,
+                    exchange = incoming.exchange,
+                    currency = incoming.currency,
+                    figi_or_isin = incoming.figi_or_isin,
+                    valid_to = NULL
+                FROM {view_name} AS incoming
+                WHERE current_row.security_id = incoming.security_id
+                """
+            )
+            self.conn.execute(
+                f"""
+                INSERT INTO securities ({', '.join(required)})
+                SELECT {', '.join(f'incoming.{column}' for column in required)}
+                FROM {view_name} AS incoming
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM securities AS current_row
+                    WHERE current_row.security_id = incoming.security_id
+                )
+                """
+            )
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        finally:
+            self.conn.unregister(view_name)
+        return incoming.height
+
     def _upsert_prices_daily_with_history(
         self,
         view_name: str,
@@ -159,6 +250,7 @@ class MarketDataStore:
             "OR p.close IS DISTINCT FROM s.close "
             "OR p.volume IS DISTINCT FROM s.volume "
             "OR p.adj_close IS DISTINCT FROM s.adj_close "
+            "OR p.session_close IS DISTINCT FROM s.session_close "
             "OR p.source IS DISTINCT FROM s.source"
         )
         self.conn.execute(
@@ -309,3 +401,7 @@ class MarketDataStore:
             index_id=index_id,
             metric=metric,
         )
+
+    def compact_prices_daily(self, output_dir: Path | str) -> Path:
+        """Export current daily prices into year-partitioned Parquet files."""
+        return compact_prices_daily(self.conn, Path(output_dir))

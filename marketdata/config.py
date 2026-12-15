@@ -25,8 +25,13 @@ class MarketDataConfig(BaseModel):
     fred_api_key: SecretStr | None = Field(
         default_factory=lambda: _env_secret("FRED_API_KEY"),
     )
+    sec_user_agent: str | None = Field(default_factory=lambda: _env_value("SEC_USER_AGENT"))
     tiingo_base_url: str = Field(default="https://api.tiingo.com")
     fred_base_url: str = Field(default="https://api.stlouisfed.org/fred")
+    sec_data_base_url: str = Field(default="https://data.sec.gov")
+    sec_company_tickers_url: str = Field(
+        default="https://www.sec.gov/files/company_tickers_exchange.json"
+    )
     max_retries: int = Field(default=5, ge=0)
     backoff_base_seconds: float = Field(default=0.5, gt=0.0)
 
@@ -36,3 +41,8 @@ def _env_secret(name: str) -> SecretStr | None:
     if value is None or not value.strip():
         return None
     return SecretStr(value.strip())
+
+
+def _env_value(name: str) -> str | None:
+    value = os.environ.get(name)
+    return value.strip() if value and value.strip() else None

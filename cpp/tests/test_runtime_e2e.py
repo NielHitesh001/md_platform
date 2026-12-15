@@ -262,7 +262,7 @@ def run_profile(binary: Path, root: Path, paced: bool, sanitizer: str, archive_s
                 # receive buffers are capped below the requested size. The
                 # paced profile remains slower, while the unpaced profile
                 # still exercises a sustained burst without overrunning it.
-                time.sleep(0.0001 if paced else 0.00001)
+                time.sleep(0.001 if paced else 0.00001)
 
         metrics_url = f"http://127.0.0.1:{metrics_port}/metrics"
         wait_metrics(metrics_url, len(seqs))

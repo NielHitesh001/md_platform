@@ -10,14 +10,21 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import boto3
+import polars as pl
 
-from marketdata.adapters import CsvAdapter, FredAdapter, TiingoAdapter
+from marketdata.adapters import (
+    CsvAdapter,
+    FredAdapter,
+    SecEdgarFundamentalsAdapter,
+    SecSecurityMasterAdapter,
+    TiingoAdapter,
+)
 from marketdata.adapters.cpp_segment_adapter import CppSegmentAdapter
 from marketdata.aggregation import AggregationConfig, aggregate_execution_events
 from marketdata.config import MarketDataConfig
-from marketdata.ingest import ingest_result
+from marketdata.ingest import ingest_result, issues_to_df
 from marketdata.quality import run_quality_checks
-from marketdata.store import MarketDataStore
+from marketdata.store import MarketDataStore, cache_path_for, write_parquet
 
 
 def _process_s3_segment(
@@ -130,7 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_p.add_argument(
         "--source",
         required=True,
-        choices=["csv", "tiingo", "fred"],
+        choices=["csv", "tiingo", "fred", "sec"],
         help="Source adapter name",
     )
     ingest_p.add_argument("--file", type=Path, default=None, help="CSV file path (for csv)")
@@ -139,6 +146,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ingest_p.add_argument("--tickers", default=None, help="Comma-separated tickers (for tiingo)")
     ingest_p.add_argument("--series", default=None, help="Comma-separated series IDs (for fred)")
+    ingest_p.add_argument(
+        "--metrics",
+        default=None,
+        help="SEC mappings metric=taxonomy:tag[:unit], comma-separated (for sec)",
+    )
     ingest_p.add_argument("--start", default=None, help="Start date YYYY-MM-DD")
     ingest_p.add_argument("--end", default=None, help="End date YYYY-MM-DD")
 
@@ -147,6 +159,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--strict",
         action="store_true",
         help="Exit with code 1 if any quality issues are found",
+    )
+
+    compact_p = sub.add_parser(
+        "compact-parquet", help="Export prices_daily as year-partitioned Parquet"
+    )
+    compact_p.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="New destination directory (defaults to <parquet-dir>/compacted/prices_daily)",
+    )
+
+    sub.add_parser(
+        "resolve-securities",
+        help="Refresh the SEC ticker/exchange/CIK master and close delisted mappings",
     )
 
     def add_s3_segment_options(command: argparse.ArgumentParser, *, one_key: bool) -> None:
@@ -201,16 +228,40 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.source == "csv":
                 if args.file is None:
                     parser.error("--file is required when --source csv")
-                result = CsvAdapter().fetch(args.file, table_name=args.table)
+                exchange_map = dict(
+                    store.query_pl("SELECT security_id, exchange FROM securities").iter_rows()
+                )
+                result = CsvAdapter(config).fetch(
+                    args.file, table_name=args.table, exchange_map=exchange_map
+                )
                 partition = args.file.stem
             elif args.source == "tiingo":
                 if not args.tickers or not args.start or not args.end:
                     parser.error("--tickers, --start, and --end are required for --source tiingo")
-                tickers = [t.strip() for t in args.tickers.split(",") if t.strip()]
+                tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
+                securities = store.query_pl(
+                    "SELECT security_id, ticker, exchange FROM securities WHERE valid_to IS NULL"
+                )
+                duplicate_tickers = (
+                    securities.group_by("ticker").len().filter(pl.col("len") > 1)
+                )
+                if not duplicate_tickers.is_empty():
+                    parser.error(
+                        "security master has ambiguous tickers; provide distinct listings: "
+                        f"{duplicate_tickers['ticker'].to_list()}"
+                    )
+                security_id_map = dict(
+                    securities.select("ticker", "security_id").iter_rows()
+                )
+                exchange_map = dict(
+                    securities.select("security_id", "exchange").iter_rows()
+                )
                 result = TiingoAdapter(config).fetch(
                     tickers,
                     start_date=date.fromisoformat(args.start),
                     end_date=date.fromisoformat(args.end),
+                    security_id_map=security_id_map,
+                    exchange_map=exchange_map,
                 )
                 partition = f"{args.start}_{args.end}"
             elif args.source == "fred":
@@ -225,6 +276,67 @@ def main(argv: Sequence[str] | None = None) -> int:
                     observation_end=end_d,
                 )
                 partition = "_".join(series_ids)
+            elif args.source == "sec":
+                if not args.tickers or not args.metrics:
+                    parser.error("--tickers and --metrics are required for --source sec")
+                tickers = [
+                    ticker.strip().upper()
+                    for ticker in args.tickers.split(",")
+                    if ticker.strip()
+                ]
+                metric_concepts: dict[str, str] = {}
+                for item in args.metrics.split(","):
+                    metric, separator, concept = item.partition("=")
+                    if not separator or not metric.strip() or not concept.strip():
+                        parser.error("--metrics entries must use metric=taxonomy:tag[:unit]")
+                    metric_concepts[metric.strip()] = concept.strip()
+
+                directory = SecSecurityMasterAdapter(config).fetch(tickers=tickers)
+                found_tickers = set(directory.data["ticker"].to_list())
+                missing = sorted(set(tickers) - found_tickers)
+                if missing:
+                    parser.error(f"SEC company directory did not resolve ticker(s): {missing}")
+                duplicates = (
+                    directory.data.group_by("ticker").len().filter(pl.col("len") > 1)
+                )
+                if not duplicates.is_empty():
+                    parser.error(
+                        "SEC company directory returned ambiguous ticker(s): "
+                        f"{duplicates['ticker'].to_list()}"
+                    )
+                master_count = store.upsert_security_master_snapshot(
+                    directory.data, close_missing=False
+                )
+                master_path = cache_path_for(
+                    config.parquet_dir, directory.source, directory.table_name, "sec-current"
+                )
+                write_parquet(directory.data, master_path)
+                if directory.report.issues:
+                    store.log_quality_batch(issues_to_df(directory.report.issues))
+                sec_mapping = {
+                    row["security_id"]: row["security_id"].split(":", 1)[0][3:]
+                    for row in directory.data.iter_rows(named=True)
+                }
+                result = SecEdgarFundamentalsAdapter(config).fetch(
+                    sec_mapping,
+                    metric_concepts,
+                    period_start=date.fromisoformat(args.start) if args.start else None,
+                    period_end=date.fromisoformat(args.end) if args.end else None,
+                )
+                partition = f"{args.start or 'all'}_{args.end or 'latest'}"
+                fundamentals_summary = ingest_result(
+                    store,
+                    result,
+                    parquet_dir=config.parquet_dir,
+                    partition=partition,
+                )
+                print(
+                    f"Resolved {master_count} securities; ingested "
+                    f"{fundamentals_summary.rows_upserted} SEC fundamentals rows "
+                    f"({len(directory.report.issues) + fundamentals_summary.issues_logged} "
+                    "issues logged)"
+                )
+                return 0
             else:
                 parser.error(f"Unsupported source: {args.source}")
                 return 2
@@ -249,6 +361,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.strict and issues:
                 return 1
             return 0
+
+        if args.command == "compact-parquet":
+            store.init_schema()
+            output_dir = args.output_dir or config.parquet_dir / "compacted" / "prices_daily"
+            result_dir = store.compact_prices_daily(output_dir)
+            print(f"Compacted prices_daily into year partitions at {result_dir}")
+            return 0
+
+        if args.command == "resolve-securities":
+            store.init_schema()
+            directory = SecSecurityMasterAdapter(config).fetch()
+            resolved = store.upsert_security_master_snapshot(directory.data, close_missing=True)
+            master_path = cache_path_for(
+                config.parquet_dir, directory.source, directory.table_name, "sec-current"
+            )
+            write_parquet(directory.data, master_path)
+            if directory.report.issues:
+                store.log_quality_batch(issues_to_df(directory.report.issues))
+            print(
+                f"SEC security master refreshed: {resolved} current listings, "
+                f"{len(directory.report.issues)} issue(s)"
+            )
+            return 1 if directory.data.is_empty() else 0
 
         if args.command in {"process-s3-segment", "recover-s3-prefix"}:
             store.init_schema()

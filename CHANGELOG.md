@@ -14,6 +14,10 @@ All notable changes to `md_platform` / `md_runtime` are documented in this file.
 - Enforced `force_exit_timeout_ms` with a process watchdog (timeout exit code 6), measured allocation-free warmed ring/envelope/fan-out paths, applied Linux runtime-thread CPU affinity when requested, and disclosed logging-only exchange replay in the startup banner.
 - Added opt-in live-provider smoke tests, clang-tidy configuration/CI, and a macOS C++ CI job alongside Linux sanitizer coverage.
 
+### Added
+- Added optional total-return dividend adjustment columns, atomic year-partitioned Parquet compaction, SEC company-facts ingestion with submission acceptance timestamps, and an SEC ticker/exchange/CIK directory resolver.
+- Added exchange-calendar session-close timestamps to newly ingested CSV/Tiingo daily bars and point-in-time filtering against those closes.
+
 ## [1.0.0] - 2026-12-06 (Contract v1.0, Wire v1)
 
 ### Added

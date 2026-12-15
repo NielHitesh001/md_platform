@@ -115,14 +115,19 @@ def as_of(
         return store.query_pl(sql, params)
 
     if table == "prices_daily":
-        clauses = ["date <= ?", "ingested_at <= ?"]
-        params = [as_of_date, ts_utc]
+        clauses = [
+            "date <= ?",
+            "ingested_at <= ?",
+            "(session_close IS NULL OR session_close <= ?)",
+        ]
+        params = [as_of_date, ts_utc, ts_utc]
         if security_id is not None:
             clauses.append("security_id = ?")
             params.append(security_id)
         where = " AND ".join(clauses)
         sql = f"""
-            SELECT security_id, date, open, high, low, close, volume, adj_close, source, ingested_at
+            SELECT security_id, date, open, high, low, close, volume, adj_close, source,
+                   ingested_at, session_close
             FROM prices_daily_history
             WHERE {where}
             QUALIFY ROW_NUMBER() OVER (

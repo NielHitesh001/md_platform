@@ -12,4 +12,8 @@ The current version of that tracked log replaces the workstation prefix with the
 
 ## History Status and Maintainer Decision
 
-No commit history has been rewritten. Recommended remediation, if removal from reachable history is required, is to coordinate a `git filter-repo` rewrite across the shared remote and active clones, then force-push the rewritten refs and have collaborators re-clone or repair their branches. This changes shared history and requires maintainer approval. Until that decision is made, the exposure remains reachable in commit `a906779`.
+No commit history has been rewritten.
+
+## Decision (2026-12-15)
+
+Leave the shared history unchanged. The finding is limited to workstation path and username context; the current tracked files are scrubbed, and the original history scan found no credentials. The username is already public through the repository owner identity. Because the repository is public, rewriting cannot retract copies already fetched, while a coordinated rewrite would invalidate existing clones and references. Revisit this decision if a credential or more sensitive personal information is found, or if a policy requires removing all historical path references.

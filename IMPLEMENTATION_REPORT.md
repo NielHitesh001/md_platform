@@ -1,5 +1,37 @@
 # Market Data Collection Engine — Current Handoff
 
+## Follow-up Update (2026-12-15)
+
+The Python store now supports optional backward dividend adjustment, DuckDB
+year-partitioned Parquet compaction with one output file per year, mapped SEC
+company-facts ingestion using the submissions API's acceptance timestamps,
+SEC ticker/exchange/CIK resolution, and exchange-calendar `session_close`
+timestamps for new CSV/Tiingo price rows.
+The `as_of` query filters those new rows until both close and ingestion time.
+Legacy rows keep a nullable close timestamp and the prior PIT behavior.
+
+The current real-S3 transport was rechecked against Moto: all three tests in
+`tests/test_s3_transport.py` passed, including signed PUT/HEAD/GET and runtime
+archival. AWS or another remote object store remains unverified because no test
+bucket or credentials are configured. SEC ingestion requires `SEC_USER_AGENT`;
+FRED vintage validation requires a key that is absent in this workspace. SEC
+acceptance timestamps also need comparison against original filing headers before
+they are relied on as exact point-in-time instants.
+
+Hosted Linux run `49472704480` passed the C++ build, regression suite, ASan,
+UBSan, OS-affinity checks, allocator-coverage test, and clang-tidy. TSan's C++
+regression programs passed; its later runtime end-to-end check failed because
+an intended UDP traffic test observed one additional packet loss under
+sanitizer load (4,199 packets received; two gap notices). The local paced
+profile now sleeps 1 ms per datagram; that adjustment has not yet been run on hosted Linux. The local
+machine has no running Docker daemon, so Linux validation depends on a future
+hosted workflow run.
+
+The Git-history decision is to leave history unchanged: the exposed path was
+scrubbed from current files, contained no credentials, and a rewrite cannot
+retract copies of this public repository. Details are in
+[`docs/audit/HISTORY_EXPOSURE.md`](docs/audit/HISTORY_EXPOSURE.md).
+
 ## Phase 2 Update (2026-12-14)
 
 Phase 2 extends the local lifecycle with deterministic ITCH execution

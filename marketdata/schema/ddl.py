@@ -27,6 +27,7 @@ CORE_TABLE_DDL: dict[str, str] = {
             adj_close DOUBLE,
             source VARCHAR NOT NULL,
             ingested_at TIMESTAMPTZ NOT NULL,
+            session_close TIMESTAMPTZ,
             PRIMARY KEY (security_id, date)
         );
     """,
@@ -42,6 +43,7 @@ CORE_TABLE_DDL: dict[str, str] = {
             adj_close DOUBLE,
             source VARCHAR NOT NULL,
             ingested_at TIMESTAMPTZ NOT NULL,
+            session_close TIMESTAMPTZ,
             PRIMARY KEY (security_id, date, ingested_at)
         );
     """,
