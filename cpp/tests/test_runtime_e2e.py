@@ -256,13 +256,17 @@ def run_profile(binary: Path, root: Path, paced: bool, sanitizer: str, archive_s
             # paced profile, preserve wire order so the runtime's stale-event
             # policy does not turn a timing test into an ordering assertion.
             send_seqs = sorted(seqs) if paced else seqs
-            for seq in send_seqs:
+            for index, seq in enumerate(send_seqs, start=1):
                 sender.sendto(make_packet(seq), ("127.0.0.1", feed_port))
                 # Keep the burst reproducible on hosted runners whose UDP
                 # receive buffers are capped below the requested size. The
-                # paced profile remains slower, while the unpaced profile
-                # still exercises a sustained burst without overrunning it.
-                time.sleep(0.0001 if paced else 0.00001)
+                # paced profile remains slower. Yield between bounded bursts
+                # so scheduler delays cannot overflow the loopback receive
+                # queue; each burst still exercises UDP ordering and loss.
+                if index % 64 == 0:
+                    time.sleep(0.005)
+                elif paced:
+                    time.sleep(0.0001)
 
         metrics_url = f"http://127.0.0.1:{metrics_port}/metrics"
         wait_metrics(metrics_url, len(seqs))
