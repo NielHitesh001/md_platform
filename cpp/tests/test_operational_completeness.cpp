@@ -167,7 +167,7 @@ void test_bounded_reorder_and_large_jump_resync() {
     assert(platform.telemetry().sequence_gaps == 0);
 }
 
-void test_sequence_gap_marks_venue_stale() {
+void test_sequence_gap_marks_current_instrument_stale() {
     MockSink sink;
     MockReplay replay;
     MarketDataPlatform<2, 32, 64, 4, 1> platform(sink, replay, /*venue_id=*/1);
@@ -175,16 +175,15 @@ void test_sequence_gap_marks_venue_stale() {
     platform.on_feed_packet(make_tick(33, 3, 101, 2'000), kFlagLineA, 2'100);
     platform.on_feed_packet(make_tick(44, 4, 102, 2'000'000), kFlagLineA, 2'000'100);
     assert(replay.requests == 1);
-    assert(replay.last_request.instrument_id == 0);
-    assert(platform.recovery_tracker().is_stale(22));
+    assert(replay.last_request.instrument_id == 33);
+    assert(!platform.recovery_tracker().is_stale(22));
     assert(platform.recovery_tracker().is_stale(33));
-    assert(platform.recovery_tracker().is_stale(44));
-    platform.on_recovery_reconciled(make_tick(22, 1, 103, 3'000'000), 3'000'100);
+    assert(!platform.recovery_tracker().is_stale(44));
+    platform.on_recovery_reconciled(make_tick(33, 1, 103, 3'000'000), 3'000'100);
     assert(platform.poll_recovery_updates() == 0);
     assert(platform.recovery_update_rejects() == 1);
-    platform.on_recovery_reconciled(make_tick(22, 2, 104, 3'100'000), 3'100'100);
+    platform.on_recovery_reconciled(make_tick(33, 2, 104, 3'100'000), 3'100'100);
     assert(platform.poll_recovery_updates() == 1);
-    assert(!platform.recovery_tracker().is_stale(22));
     assert(!platform.recovery_tracker().is_stale(33));
 }
 
@@ -252,7 +251,7 @@ int main() {
     test_graceful_shutdown_drain();
     test_first_observed_sequence_initializes_arbitrator();
     test_bounded_reorder_and_large_jump_resync();
-    test_sequence_gap_marks_venue_stale();
+    test_sequence_gap_marks_current_instrument_stale();
     test_recovery_snapshot_replaces_book_state();
     test_hot_symbol_migration_hands_off_book_and_conflation_order();
     std::cout << "All C++20 operational completeness checks passed!\n";

@@ -656,6 +656,7 @@ int main(int argc, char** argv) {
             http_srv.stop();
             return 2;
         }
+        platform->poll_archival(md::ingest::realtime_now_ns());
         if (log_lvl <= LogLevel::Info) {
             std::cout << "[INFO] Replayed file=" << replay_file
                       << " format=" << (capture.timestamped() ? "MDREC1" : "legacy-no-timestamps")
@@ -685,7 +686,7 @@ int main(int argc, char** argv) {
                                    std::memory_order_release);
             if (cfg.feed_port > 0) {
                 if (udp_rx->wait_readable(100)) {
-                    const auto now_ns = static_cast<std::uint64_t>(
+                    const std::uint64_t now_ns = static_cast<std::uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count());
@@ -701,6 +702,7 @@ int main(int argc, char** argv) {
                             p, dist_now_ns,
                             [](const md::hotpath::CanonicalEnvelope&) noexcept {});
                     }
+                    platform->poll_archival(now_ns);
                     unrecovered_gaps.store(platform->recovery_tracker().stale_count(),
                                            std::memory_order_release);
                 }
@@ -723,10 +725,7 @@ int main(int argc, char** argv) {
     udp_rx->request_stop();
     shutdown_deadline.arm();
     const auto drain = platform->graceful_shutdown_drain(
-        static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count()),
+        md::ingest::realtime_now_ns(),
         [](const md::hotpath::CanonicalEnvelope&) noexcept {},
         [](const md::hotpath::CanonicalEnvelope&) noexcept {});
     http_srv.stop();

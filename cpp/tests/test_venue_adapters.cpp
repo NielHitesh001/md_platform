@@ -91,19 +91,12 @@ std::vector<std::byte> encode_itch_exec(std::uint16_t locate,
     return msg;
 }
 
-std::vector<std::byte> encode_itch_unknown(std::uint16_t len) {
-    std::vector<std::byte> msg(2 + len, std::byte{0});
-    write_be16(msg, 0, len);
-    msg[2] = static_cast<std::byte>('Z');
-    return msg;
-}
-
 std::vector<std::byte> encode_itch_delete(std::uint16_t locate,
                                          std::uint64_t ts,
                                          std::uint64_t order_ref) {
-    std::vector<std::byte> msg(21, std::byte{0});
+    std::vector<std::byte> msg(2 + 19, std::byte{0});
     write_be16(msg, 0, 19);
-    msg[2] = static_cast<std::byte>('D');
+    msg[2] = std::byte{'D'};
     write_be16(msg, 3, locate);
     write_be48(msg, 7, ts);
     write_be64(msg, 13, order_ref);
@@ -111,20 +104,27 @@ std::vector<std::byte> encode_itch_delete(std::uint16_t locate,
 }
 
 std::vector<std::byte> encode_itch_replace(std::uint16_t locate,
-                                          std::uint64_t ts,
-                                          std::uint64_t old_ref,
-                                          std::uint64_t new_ref,
-                                          std::uint32_t shares,
-                                          std::uint32_t price_1e4) {
-    std::vector<std::byte> msg(37, std::byte{0});
+                                           std::uint64_t ts,
+                                           std::uint64_t orig_ref,
+                                           std::uint64_t new_ref,
+                                           std::uint32_t shares,
+                                           std::uint32_t price_1e4) {
+    std::vector<std::byte> msg(2 + 35, std::byte{0});
     write_be16(msg, 0, 35);
-    msg[2] = static_cast<std::byte>('U');
+    msg[2] = std::byte{'U'};
     write_be16(msg, 3, locate);
     write_be48(msg, 7, ts);
-    write_be64(msg, 13, old_ref);
+    write_be64(msg, 13, orig_ref);
     write_be64(msg, 21, new_ref);
     write_be32(msg, 29, shares);
     write_be32(msg, 33, price_1e4);
+    return msg;
+}
+
+std::vector<std::byte> encode_itch_unknown(std::uint16_t len) {
+    std::vector<std::byte> msg(2 + len, std::byte{0});
+    write_be16(msg, 0, len);
+    msg[2] = static_cast<std::byte>('Z');
     return msg;
 }
 
@@ -192,7 +192,11 @@ public:
 
 class MockReplay final : public IReplayClient {
 public:
-    bool request_replay(const ReplayRequest&) noexcept override { return true; }
+    bool request_replay(const ReplayRequest&) noexcept override {
+        ++requests;
+        return true;
+    }
+    std::uint64_t requests{0};
 };
 
 void test_itch_adapter_and_platform_integration() {
@@ -323,6 +327,197 @@ void test_mdp3_adapter() {
     assert(payload.delta_bps == 5200);
 }
 
+void test_itch_unsupported_message_no_false_gap() {
+    // 1. Unsupported message ('Z') between two Adds must not trigger a false gap.
+    {
+        Itch50Adapter<1024> itch(/*venue_id=*/1, /*initial_seq=*/1);
+        FeedSessionDriver driver(itch);
+        MockSink sink;
+        MockReplay replay;
+        MarketDataPlatform<2, 64, 64, 4, 1> platform(sink, replay, /*venue_id=*/1, /*hot_threshold=*/100);
+
+        auto m1 = encode_itch_add(42, 1'000'000, 1001, 'B', 100, 1'500'000);
+        auto m2 = encode_itch_unknown(10);
+        auto m3 = encode_itch_add(42, 1'001'000, 1002, 'B', 200, 1'501'000);
+
+        std::vector<std::byte> datagram;
+        datagram.insert(datagram.end(), m1.begin(), m1.end());
+        datagram.insert(datagram.end(), m2.begin(), m2.end());
+        datagram.insert(datagram.end(), m3.begin(), m3.end());
+
+        (void)driver.process_datagram(
+            datagram.data(), datagram.size(), 1'002'000,
+            [&](const CanonicalEnvelope& env) {
+                platform.on_feed_packet(env, kFlagLineA, 1'003'000);
+            },
+            [&](std::uint64_t skipped_seq) {
+                platform.on_skipped_sequence(skipped_seq, kFlagLineA);
+            });
+
+        assert(platform.arbitrator().gaps_detected() == 0);
+        assert(replay.requests == 0);
+    }
+
+    // 2. ITCH Delete ('D') between two Adds: zero gaps, zero replay requests, and book updated.
+    {
+        Itch50Adapter<1024> itch(/*venue_id=*/1, /*initial_seq=*/1);
+        FeedSessionDriver driver(itch);
+        MockSink sink;
+        MockReplay replay;
+        MarketDataPlatform<2, 64, 64, 4, 1> platform(sink, replay, /*venue_id=*/1, /*hot_threshold=*/100);
+
+        auto m1 = encode_itch_add(42, 1'000'000, 2001, 'B', 100, 1'500'000);
+        auto m2 = encode_itch_delete(42, 1'000'500, 2001);
+        auto m3 = encode_itch_add(42, 1'001'000, 2002, 'B', 50, 1'510'000);
+
+        std::vector<std::byte> datagram;
+        datagram.insert(datagram.end(), m1.begin(), m1.end());
+        datagram.insert(datagram.end(), m2.begin(), m2.end());
+        datagram.insert(datagram.end(), m3.begin(), m3.end());
+
+        (void)driver.process_datagram(
+            datagram.data(), datagram.size(), 1'002'000,
+            [&](const CanonicalEnvelope& env) {
+                platform.on_feed_packet(env, kFlagLineA, 1'003'000);
+            },
+            [&](std::uint64_t skipped_seq) {
+                platform.on_skipped_sequence(skipped_seq, kFlagLineA);
+            });
+
+        assert(platform.arbitrator().gaps_detected() == 0);
+        assert(replay.requests == 0);
+
+        CanonicalEnvelope snap_env{};
+        OrderBookL2<5> snap_book{};
+        assert(platform.read_book_snapshot(42, 3, snap_env, snap_book));
+        assert(snap_book.bid_levels == 1);
+        assert(snap_book.bids[0].price_ns == 151'000'000'000LL);
+        assert(snap_book.bids[0].size == 50);
+    }
+}
+
+void test_itch_replace_updates_book() {
+    Itch50Adapter<1024> itch(/*venue_id=*/1, /*initial_seq=*/1);
+    FeedSessionDriver driver(itch);
+    MockSink sink;
+    MockReplay replay;
+    MarketDataPlatform<2, 64, 64, 4, 1> platform(sink, replay, /*venue_id=*/1, /*hot_threshold=*/100);
+
+    // 1. Add 500 @ 100.00 (price_1e4 = 1'000'000 -> 100'000'000'000 ns), replace to 101.00 with 500 shares.
+    auto a1 = encode_itch_add(42, 1'000'000, 3001, 'B', 500, 1'000'000);
+    auto u1 = encode_itch_replace(42, 1'001'000, 3001, 3002, 500, 1'010'000);
+    std::vector<std::byte> d1;
+    d1.insert(d1.end(), a1.begin(), a1.end());
+    d1.insert(d1.end(), u1.begin(), u1.end());
+    (void)driver.process_datagram(
+        d1.data(), d1.size(), 1'002'000,
+        [&](const CanonicalEnvelope& env) { platform.on_feed_packet(env, kFlagLineA, 1'003'000); },
+        [&](std::uint64_t skipped_seq) { platform.on_skipped_sequence(skipped_seq, kFlagLineA); });
+
+    CanonicalEnvelope snap_env{};
+    OrderBookL2<5> snap_book{};
+    assert(platform.read_book_snapshot(42, 3, snap_env, snap_book));
+    assert(snap_book.bid_levels == 1);
+    assert(snap_book.bids[0].price_ns == 101'000'000'000LL);
+    assert(snap_book.bids[0].size == 500);
+
+    // 2. Replace at the same price level (101.00): 500 -> 300 shares.
+    auto u2 = encode_itch_replace(42, 1'004'000, 3002, 3003, 300, 1'010'000);
+    (void)driver.process_datagram(
+        u2.data(), u2.size(), 1'005'000,
+        [&](const CanonicalEnvelope& env) { platform.on_feed_packet(env, kFlagLineA, 1'006'000); },
+        [&](std::uint64_t skipped_seq) { platform.on_skipped_sequence(skipped_seq, kFlagLineA); });
+
+    assert(platform.read_book_snapshot(42, 3, snap_env, snap_book));
+    assert(snap_book.bid_levels == 1);
+    assert(snap_book.bids[0].price_ns == 101'000'000'000LL);
+    assert(snap_book.bids[0].size == 300);
+
+    // 3. Replace of an unknown order (9999) must not corrupt the book or trigger a gap.
+    auto u_unk = encode_itch_replace(42, 1'007'000, 9999, 9998, 777, 1'050'000);
+    (void)driver.process_datagram(
+        u_unk.data(), u_unk.size(), 1'008'000,
+        [&](const CanonicalEnvelope& env) { platform.on_feed_packet(env, kFlagLineA, 1'009'000); },
+        [&](std::uint64_t skipped_seq) { platform.on_skipped_sequence(skipped_seq, kFlagLineA); });
+
+    assert(platform.arbitrator().gaps_detected() == 0);
+    assert(platform.read_book_snapshot(42, 3, snap_env, snap_book));
+    assert(snap_book.bid_levels == 1);
+    assert(snap_book.bids[0].price_ns == 101'000'000'000LL);
+    assert(snap_book.bids[0].size == 300);
+
+    // 4. Replace that moves an order outside the 5-level depth.
+    // Fill 5 bid levels: 105, 104, 103, 102, 101 (already have 101@300). Add another order at 105,
+    // then replace one of the 105 orders down to 99 (outside top 5).
+    auto b102 = encode_itch_add(42, 1'010'000, 3010, 'B', 100, 1'020'000);
+    auto b103 = encode_itch_add(42, 1'011'000, 3011, 'B', 100, 1'030'000);
+    auto b104 = encode_itch_add(42, 1'012'000, 3012, 'B', 100, 1'040'000);
+    auto b105a = encode_itch_add(42, 1'013'000, 3013, 'B', 100, 1'050'000);
+    auto b105b = encode_itch_add(42, 1'014'000, 3014, 'B', 200, 1'050'000);
+    auto u_deep = encode_itch_replace(42, 1'015'000, 3014, 3015, 200, 990'000);
+    std::vector<std::byte> d4;
+    for (const auto& m : {b102, b103, b104, b105a, b105b, u_deep}) {
+        d4.insert(d4.end(), m.begin(), m.end());
+    }
+    (void)driver.process_datagram(
+        d4.data(), d4.size(), 1'016'000,
+        [&](const CanonicalEnvelope& env) { platform.on_feed_packet(env, kFlagLineA, 1'017'000); },
+        [&](std::uint64_t skipped_seq) { platform.on_skipped_sequence(skipped_seq, kFlagLineA); });
+
+    assert(platform.read_book_snapshot(42, 3, snap_env, snap_book));
+    assert(snap_book.bid_levels == 5);
+    assert(snap_book.bids[0].price_ns == 105'000'000'000LL);
+    assert(snap_book.bids[0].size == 100);  // 200 removed from 105, 100 remains
+    assert(snap_book.bids[4].price_ns == 101'000'000'000LL);  // 99 is outside top 5
+}
+
+void test_itch_order_table_churn_and_unknown_order() {
+    // 1. 100,000 add/cancel cycles on a 4096-slot table, then execute on a fresh order.
+    Itch50Adapter<4096> itch(/*venue_id=*/1, /*initial_seq=*/1);
+    for (std::uint64_t i = 1; i <= 100'000; ++i) {
+        auto add = encode_itch_add(42, 1'000'000 + i, i, 'B', 100, 1'500'000);
+        const auto r1 = itch.decode_next(add.data(), add.size(), 2'000'000);
+        assert(r1.status == DecodeStatus::Ok);
+
+        auto cancel = encode_itch_delete(42, 1'000'000 + i, i);
+        const auto r2 = itch.decode_next(cancel.data(), cancel.size(), 2'000'000);
+        assert(r2.status == DecodeStatus::Ok);
+    }
+
+    auto fresh_add = encode_itch_add(42, 3'000'000, 999'999, 'B', 100, 1'234'500);
+    const auto ra = itch.decode_next(fresh_add.data(), fresh_add.size(), 3'000'000);
+    assert(ra.status == DecodeStatus::Ok);
+
+    auto fresh_exec = encode_itch_exec(42, 3'001'000, 999'999, 50);
+    const auto re = itch.decode_next(fresh_exec.data(), fresh_exec.size(), 3'001'000);
+    assert(re.status == DecodeStatus::Ok);
+    const auto exec_payload = re.envelope.get_payload<EquityL3Payload>();
+    assert(exec_payload.price_ns == 123'450'000'000LL);
+
+    // 2. Execute on an unknown order must increment unknown_order_count and never emit price 0.
+    FeedSessionDriver driver(itch);
+    auto unk_exec = encode_itch_exec(42, 3'002'000, 777'777'777, 10);
+    std::size_t emitted = 0;
+    (void)driver.process_datagram(
+        unk_exec.data(), unk_exec.size(), 3'002'000,
+        [&](const CanonicalEnvelope&) { ++emitted; });
+    assert(emitted == 0);
+    assert(itch.unknown_order_count() == 1);
+    assert(driver.metrics().unknown_orders == 1);
+
+    // 3. Full table on insert increments table_full_count and flags the envelope without overwriting.
+    Itch50Adapter<4> small_itch(/*venue_id=*/1, /*initial_seq=*/1);
+    for (std::uint64_t i = 1; i <= 4; ++i) {
+        auto a = encode_itch_add(42, 1'000'000, i, 'B', 100, 1'000'000);
+        assert(small_itch.decode_next(a.data(), a.size(), 1'000'000).status == DecodeStatus::Ok);
+    }
+    auto a5 = encode_itch_add(42, 1'000'000, 5, 'B', 100, 1'010'000);
+    const auto r5 = small_itch.decode_next(a5.data(), a5.size(), 1'000'000);
+    assert(r5.status == DecodeStatus::Ok);
+    assert((r5.envelope.header.flags & kFlagStale) != 0);
+    assert(small_itch.table_full_count() == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -331,6 +526,9 @@ int main() {
     test_itch_order_table_reuses_terminal_slots();
     test_itch_attributed_add_and_execution_with_price();
     test_mdp3_adapter();
+    test_itch_unsupported_message_no_false_gap();
+    test_itch_replace_updates_book();
+    test_itch_order_table_churn_and_unknown_order();
     std::cout << "All C++20 venue protocol adapter checks passed!\n";
     return 0;
 }

@@ -67,6 +67,10 @@ class CppSegmentAdapter(BaseAdapter):
             payload_size = _uint(envelope, 6, 2, byte_order)
             if magic != 0x4D44 or schema_version != 1 or payload_size > 64:
                 raise ValueError(f"invalid canonical envelope at event index {index}")
+            # EquityL3Replace has a distinct 40-byte payload containing both the
+            # previous and replacement level values; it is not an EquityL3Payload.
+            if envelope[3] == 4 and payload_size != 40:
+                raise ValueError(f"invalid EquityL3Replace payload at event index {index}")
             rows.append(
                 {
                     "event_key": f"{key}#{index}",

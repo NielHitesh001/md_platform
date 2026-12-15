@@ -78,6 +78,8 @@ struct alignas(8) EquityReplacePayload {
     std::uint8_t side{0};
     std::array<std::uint8_t, 3> tail_padding{};
 };
+static_assert(sizeof(EquityL3Payload) == 24);
+static_assert(sizeof(EquityReplacePayload) == 40);
 
 struct alignas(8) OptionQuotePayload {
     std::int64_t bid_price_ns{0};
@@ -329,61 +331,75 @@ struct OrderBookL2 {
     }
 
 private:
+    static void add_to_levels(std::array<PriceLevel, DepthLevels>& levels,
+                              std::uint8_t& count,
+                              std::int64_t price_ns,
+                              std::uint32_t size,
+                              bool descending) noexcept {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (levels[i].price_ns == price_ns) {
+                levels[i].size += size;
+                ++levels[i].order_count;
+                return;
+            }
+        }
+        std::size_t insert_at = count;
+        for (std::size_t i = 0; i < count; ++i) {
+            const bool better =
+                descending ? (price_ns > levels[i].price_ns) : (price_ns < levels[i].price_ns);
+            if (better) {
+                insert_at = i;
+                break;
+            }
+        }
+        if (insert_at >= DepthLevels) return;  // Deeper than tracked L2 depth.
+        const std::size_t limit =
+            (count < DepthLevels) ? static_cast<std::size_t>(count) : (DepthLevels - 1);
+        for (std::size_t i = limit; i > insert_at; --i) {
+            levels[i] = levels[i - 1];
+        }
+        levels[insert_at] = PriceLevel{.price_ns = price_ns, .size = size, .order_count = 1};
+        if (count < DepthLevels) ++count;
+    }
+
+    static void remove_from_levels(std::array<PriceLevel, DepthLevels>& levels,
+                                   std::uint8_t& count,
+                                   std::int64_t price_ns,
+                                   std::uint32_t size,
+                                   bool decrement_order_count) noexcept {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (levels[i].price_ns == price_ns) {
+                if (levels[i].size <= size) {
+                    remove_at(levels, count, i);
+                } else {
+                    levels[i].size -= size;
+                    if (decrement_order_count && levels[i].order_count > 0) {
+                        --levels[i].order_count;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
     static void apply_side(std::array<PriceLevel, DepthLevels>& levels,
                            std::uint8_t& count,
                            const EquityL3Payload& p,
                            bool descending) noexcept {
-        // Find existing price level.
-        std::size_t pos = count;
-        for (std::size_t i = 0; i < count; ++i) {
-            if (levels[i].price_ns == p.price_ns) {
-                pos = i;
-                break;
-            }
-        }
-
         if (p.action == 0) {  // Add
-            if (pos < count) {
-                levels[pos].size += p.size;
-                ++levels[pos].order_count;
-                return;
-            }
-            // Insert into sorted position.
-            std::size_t insert_at = count;
+            add_to_levels(levels, count, p.price_ns, p.size, descending);
+        } else if (p.action == 1) {  // Modify / Replace
             for (std::size_t i = 0; i < count; ++i) {
-                const bool better =
-                    descending ? (p.price_ns > levels[i].price_ns) : (p.price_ns < levels[i].price_ns);
-                if (better) {
-                    insert_at = i;
-                    break;
-                }
-            }
-            if (insert_at >= DepthLevels) return;  // Deeper than tracked L2 depth.
-            const std::size_t limit =
-                (count < DepthLevels) ? static_cast<std::size_t>(count) : (DepthLevels - 1);
-            for (std::size_t i = limit; i > insert_at; --i) {
-                levels[i] = levels[i - 1];
-            }
-            levels[insert_at] = PriceLevel{.price_ns = p.price_ns, .size = p.size, .order_count = 1};
-            if (count < DepthLevels) ++count;
-        } else if (p.action == 1) {  // Modify
-            if (pos < count) {
-                levels[pos].size = p.size;
-                if (p.size == 0) {
-                    remove_at(levels, count, pos);
+                if (levels[i].price_ns == p.price_ns) {
+                    levels[i].size = p.size;
+                    if (p.size == 0) {
+                        remove_at(levels, count, i);
+                    }
+                    return;
                 }
             }
         } else if (p.action == 2 || p.action == 3) {  // Cancel or Execute
-            if (pos < count) {
-                if (levels[pos].size <= p.size) {
-                    remove_at(levels, count, pos);
-                } else {
-                    levels[pos].size -= p.size;
-                    if (p.action == 2 && levels[pos].order_count > 0) {
-                        --levels[pos].order_count;
-                    }
-                }
-            }
+            remove_from_levels(levels, count, p.price_ns, p.size, /*decrement_order_count=*/(p.action == 2));
         }
     }
 

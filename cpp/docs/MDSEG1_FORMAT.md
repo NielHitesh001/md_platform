@@ -42,7 +42,7 @@ header. Offsets below are relative to the start of an envelope.
 | 112 | 16 | Cache-line padding; currently zero |
 
 Defined payload structures fit within the payload region: Equity L3 events
-(24 bytes), equity replaces (40 bytes), option quotes (32 bytes), fixed-income
+(24 bytes), equity replaces (`EquityReplacePayload`, 40 bytes), option quotes (32 bytes), fixed-income
 quotes (32 bytes), and gap notices (24 bytes). Prices use signed integer
 nanounits (1e-9), not floating point. The concrete structures and enum values
 are defined in `cpp/include/marketdata_hotpath.hpp`.
@@ -51,8 +51,9 @@ are defined in `cpp/include/marketdata_hotpath.hpp`.
 
 `exchange_ts_ns` is not universally Unix epoch time. For Nasdaq ITCH, the
 adapter stores the protocol's six-byte nanoseconds-since-midnight value. The
-aggregator combines it with the local market date from `ingest_ts_ns`, then
-interprets it in the configured exchange timezone. Other feeds may provide an
+aggregator requires an explicit session date for time-of-day captures and
+interprets it in the configured exchange timezone. It does not infer replay
+dates from the current ingest clock. Other feeds may provide an
 epoch timestamp; select `--timestamp-mode epoch_ns` only when that feed's
 contract specifies Unix epoch nanoseconds. Do not infer dates for a feed without
 an explicit timestamp contract.

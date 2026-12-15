@@ -53,6 +53,14 @@ class MarketDataStore:
         self.conn.execute(
             "ALTER TABLE marketdata_events ADD COLUMN IF NOT EXISTS byte_order UTINYINT DEFAULT 1"
         )
+        macro_cols = {
+            row[1] for row in self.conn.execute("PRAGMA table_info('macro_series')").fetchall()
+        }
+        if "release_timing_unknown" not in macro_cols:
+            self.conn.execute(
+                "ALTER TABLE macro_series "
+                "ADD COLUMN release_timing_unknown BOOLEAN DEFAULT FALSE"
+            )
         self._migrate_prices_daily_history()
 
     def _migrate_prices_daily_history(self) -> None:
@@ -93,6 +101,8 @@ class MarketDataStore:
 
         key_columns = tuple(key_columns)
         deduped = df.unique(subset=list(key_columns), keep="last", maintain_order=True)
+        if table_name == "macro_series" and "release_timing_unknown" not in deduped.columns:
+            deduped = deduped.with_columns(pl.lit(False).alias("release_timing_unknown"))
         duplicate_keys = (
             df.group_by(list(key_columns)).len().filter(pl.col("len") > 1).iter_rows(named=True)
         )

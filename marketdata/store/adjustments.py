@@ -23,13 +23,22 @@ def adjust_prices(
         "split_adj_close",
         "split_adj_volume",
     )
+    legacy_names = ("adj_open", "adj_high", "adj_low", "adj_close", "adj_volume")
     if prices.is_empty():
-        return prices.with_columns(
+        result = prices.with_columns(
             pl.col("open").alias(output_names[0]),
             pl.col("high").alias(output_names[1]),
             pl.col("low").alias(output_names[2]),
             pl.col("close").alias(output_names[3]),
             pl.col("volume").alias(output_names[4]),
+        )
+        if "adj_close" not in prices.columns:
+            result = result.with_columns(pl.col(output_names[3]).alias(legacy_names[3]))
+        return result.with_columns(
+            pl.col(output_names[0]).alias(legacy_names[0]),
+            pl.col(output_names[1]).alias(legacy_names[1]),
+            pl.col(output_names[2]).alias(legacy_names[2]),
+            pl.col(output_names[4]).alias(legacy_names[4]),
         )
 
     splits = corporate_actions.filter(pl.col("action_type") == "split").select(
@@ -39,12 +48,20 @@ def adjust_prices(
         raise ValueError("split action values must be finite and greater than zero")
 
     if splits.is_empty():
-        return prices.with_columns(
+        result = prices.with_columns(
             pl.col("open").alias(output_names[0]),
             pl.col("high").alias(output_names[1]),
             pl.col("low").alias(output_names[2]),
             pl.col("close").alias(output_names[3]),
             pl.col("volume").alias(output_names[4]),
+        )
+        if "adj_close" not in prices.columns:
+            result = result.with_columns(pl.col(output_names[3]).alias(legacy_names[3]))
+        return result.with_columns(
+            pl.col(output_names[0]).alias(legacy_names[0]),
+            pl.col(output_names[1]).alias(legacy_names[1]),
+            pl.col(output_names[2]).alias(legacy_names[2]),
+            pl.col(output_names[4]).alias(legacy_names[4]),
         )
 
     # Cross-join per security_id to find all splits with ex_date > bar date
@@ -61,7 +78,7 @@ def adjust_prices(
         .agg(pl.col("_factor").product().alias("_cum_split_factor"))
     )
 
-    return (
+    result = (
         prices.join(joined, on=["security_id", "date"], how="left")
         .with_columns(pl.col("_cum_split_factor").fill_null(1.0))
         .with_columns(
@@ -73,4 +90,12 @@ def adjust_prices(
         )
         .drop("_cum_split_factor")
         .sort(["security_id", "date"])
+    )
+    if "adj_close" not in prices.columns:
+        result = result.with_columns(pl.col(output_names[3]).alias(legacy_names[3]))
+    return result.with_columns(
+        pl.col(output_names[0]).alias(legacy_names[0]),
+        pl.col(output_names[1]).alias(legacy_names[1]),
+        pl.col(output_names[2]).alias(legacy_names[2]),
+        pl.col(output_names[4]).alias(legacy_names[4]),
     )

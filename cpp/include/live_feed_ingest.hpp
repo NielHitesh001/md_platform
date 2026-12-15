@@ -22,6 +22,13 @@
 
 namespace md::ingest {
 
+[[nodiscard]] inline std::uint64_t realtime_now_ns() noexcept {
+    timespec ts{};
+    if (::clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+           static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
 struct DatagramPacket {
     const std::byte* data{nullptr};
     std::size_t size{0};
@@ -279,7 +286,7 @@ public:
         iov.iov_base = buf;
         iov.iov_len = buf_cap;
 
-        alignas(cmsghdr) std::array<std::byte, 64> cbuf{};
+        alignas(cmsghdr) std::array<std::byte, 128> cbuf{};
         msghdr msg{};
         sockaddr_in sender{};
         msg.msg_name = &sender;
@@ -735,6 +742,9 @@ public:
                 pkt.nic_ingest_ts_ns,
                 [&](const md::hotpath::CanonicalEnvelope& env) noexcept {
                     platform_.on_feed_packet(env, pkt.line_flag, now_ns);
+                },
+                [&](std::uint64_t skipped_seq) noexcept {
+                    platform_.on_skipped_sequence(skipped_seq, pkt.line_flag);
                 });
             stats_.envelopes_forwarded += n;
             total_envelopes += n;
@@ -814,11 +824,10 @@ public:
                 payload_len,
                 pkt.nic_ingest_ts_ns,
                 [&](const md::hotpath::CanonicalEnvelope& env) noexcept {
-                    const auto process_now_ns = static_cast<std::uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count());
-                    platform_.on_feed_packet(env, pkt.line_flag, process_now_ns);
+                    platform_.on_feed_packet(env, pkt.line_flag, now_ns);
+                },
+                [&](std::uint64_t skipped_seq) noexcept {
+                    platform_.on_skipped_sequence(skipped_seq, pkt.line_flag);
                 });
             if (driver_.metrics().malformed_packets > prev_malformed) {
                 stats_.parse_errors += (driver_.metrics().malformed_packets - prev_malformed);

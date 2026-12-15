@@ -513,6 +513,69 @@ void test_sustained_udp_loopback_with_replay_recovery() {
               << "\n";
 }
 
+void test_udp_real_ingest_timestamps_and_plausible_latency() {
+    UdpDatagramSource udp_rx(kFlagLineA);
+    assert(udp_rx.bind_udp("127.0.0.1", 0, nullptr, 65536));
+    const std::uint16_t rx_port = udp_rx.bound_port();
+
+    const int tx_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(tx_fd >= 0);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(rx_port);
+    assert(::inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr) == 1);
+
+    auto realtime_ns = []() -> std::uint64_t {
+        timespec ts{};
+        assert(::clock_gettime(CLOCK_REALTIME, &ts) == 0);
+        return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+               static_cast<std::uint64_t>(ts.tv_nsec);
+    };
+
+    const std::uint64_t before_ns = realtime_ns();
+    auto msg = encode_itch_add(42, 1'000'000, 1, 'B', 100, 1'500'000);
+    auto pkt = wrap_moldudp64(1, 1, msg);
+    const ssize_t sent = ::sendto(
+        tx_fd, pkt.data(), pkt.size(), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    assert(sent == static_cast<ssize_t>(pkt.size()));
+
+    assert(udp_rx.wait_readable(500));
+    std::array<std::byte, 256> rx_buf{};
+    DatagramPacket dp{};
+    assert(udp_rx.poll_datagram(rx_buf.data(), rx_buf.size(), dp));
+    const std::uint64_t after_ns = realtime_ns();
+
+    // nic_ingest_ts_ns must be within 50ms of real CLOCK_REALTIME receipt time (not a 1e9 counter).
+    constexpr std::uint64_t kTolNs = 50'000'000ULL;
+    assert(dp.nic_ingest_ts_ns + kTolNs >= before_ns);
+    assert(dp.nic_ingest_ts_ns <= after_ns + kTolNs);
+
+    ::close(tx_fd);
+    udp_rx.close_socket();
+
+    // Also verify end_to_end latency histogram records plausible (< 50ms) non-negative values.
+    NullSink sink;
+    RecordingReplay replay;
+    MarketDataPlatform<2, 64, 64, 4, 1> platform(sink, replay, /*venue_id=*/1, /*hot_threshold=*/10000);
+    CanonicalEnvelope env{};
+    env.header.msg_type = MsgType::EquityL3;
+    env.header.instrument_id = 42;
+    env.header.venue_seq = 1;
+    env.header.exchange_ts_ns = 1'000'000;  // ITCH ns since midnight (different clock domain)
+    env.header.ingest_ts_ns = dp.nic_ingest_ts_ns;
+    env.set_payload(EquityL3Payload{.order_id = 1, .price_ns = 150'000'000'000LL, .size = 100});
+
+    const std::uint64_t proc_ns = realtime_ns();
+    platform.on_feed_packet(env, kFlagLineA, proc_ns);
+    const std::uint64_t dist_ns = realtime_ns();
+    platform.poll_distribution(0, dist_ns, [](const CanonicalEnvelope&) noexcept {});
+    platform.poll_distribution(1, dist_ns, [](const CanonicalEnvelope&) noexcept {});
+
+    const auto& e2e = platform.latency_tracker().end_to_end();
+    assert(e2e.count() == 1);
+    assert(e2e.bucket(6) == 0);  // Must NOT be > 500us (+Inf) on localhost!
+}
+
 }  // namespace
 
 int main() {
@@ -524,6 +587,7 @@ int main() {
     test_clean_shutdown_wakeup();
     test_deterministic_loss_patterns();
     test_sustained_udp_loopback_with_replay_recovery();
+    test_udp_real_ingest_timestamps_and_plausible_latency();
     std::cout << "All C++20 live feed integration checks passed!\n";
     return 0;
 }

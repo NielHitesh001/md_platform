@@ -65,6 +65,25 @@ def test_cpp_segment_adapter_parses_big_endian_mdseg1() -> None:
     assert row["venue_seq"] == "1001"
 
 
+def test_cpp_segment_adapter_roundtrips_itch_replace_payload() -> None:
+    record = bytearray(128)
+    payload = bytearray(40)
+    struct.pack_into("<QqIB", payload, 0, 3001, 100_000_000_000, 500, 0)
+    struct.pack_into("<qIB", payload, 24, 101_000_000_000, 300, 0)
+    struct.pack_into("<HBBBBH", record, 0, 0x4D44, 1, 4, 1, 0, 40)
+    struct.pack_into("<QQQQQ", record, 8, 42, 2, 2, 1_001_000, 1_002_000)
+    record[48:88] = payload
+    body = b"MDSEG1\r\n" + bytes((1, 1, 128, 0)) + (1).to_bytes(4, "little") + record
+
+    result = CppSegmentAdapter().fetch(FakeS3(body), "test-bucket", "run/segment-1.mdseg")
+    row = result.data.row(0, named=True)
+    imported = bytes.fromhex(row["payload_hex"])
+    assert row["message_type"] == 4
+    assert len(imported) == 40
+    assert struct.unpack_from("<qI", imported, 8) == (100_000_000_000, 500)
+    assert struct.unpack_from("<qI", imported, 24) == (101_000_000_000, 300)
+
+
 @pytest.mark.parametrize(
     "body",
     [

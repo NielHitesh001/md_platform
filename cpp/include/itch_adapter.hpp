@@ -20,6 +20,8 @@ public:
 
     [[nodiscard]] std::uint32_t venue_id() const noexcept override { return venue_id_; }
     [[nodiscard]] std::uint64_t order_table_overflows() const noexcept { return order_table_overflows_; }
+    [[nodiscard]] std::uint64_t table_full_count() const noexcept { return order_table_overflows_; }
+    [[nodiscard]] std::uint64_t unknown_order_count() const noexcept { return unknown_order_events_; }
 
     // Called by MoldUDP64 framing layer when a packet header specifies the starting sequence.
     void set_next_seq(std::uint64_t seq) noexcept { next_seq_ = seq; }
@@ -56,12 +58,15 @@ public:
             const std::uint32_t shares = read_be32(body + 20);
             const std::int64_t price_ns = static_cast<std::int64_t>(read_be32(body + 32)) * 100'000LL;
 
-            track_order(order_ref, order_ref, price_ns, shares, side);
+            const bool tracked = track_order(order_ref, order_ref, price_ns, shares, side);
+            auto env = make_equity_env(locate, seq, exch_ts, nic_ingest_ts_ns,
+                                       order_ref, price_ns, shares, side, 0);
+            if (!tracked) env.header.flags |= md::hotpath::kFlagStale;
             return DecodeResult{
                 .status = DecodeStatus::Ok,
                 .bytes_consumed = frame_bytes,
-                .envelope = make_equity_env(locate, seq, exch_ts, nic_ingest_ts_ns,
-                                            order_ref, price_ns, shares, side, /*action=*/0),
+                .envelope = env,
+                .order_table_full = !tracked,
             };
         }
 
@@ -76,7 +81,9 @@ public:
             std::uint8_t side = 0;
             std::uint32_t remaining = 0;
             std::uint64_t canonical_ref = order_ref;
-            lookup_order(order_ref, price_ns, remaining, side, canonical_ref);
+            if (!lookup_order(order_ref, price_ns, remaining, side, canonical_ref)) {
+                return make_unknown_order_result(frame_bytes, seq);
+            }
             if (exec_shares >= remaining) erase_order(order_ref);
             else update_order_size(order_ref, remaining - exec_shares);
             return DecodeResult{
@@ -99,7 +106,9 @@ public:
             std::uint8_t side = 0;
             std::uint32_t remaining = 0;
             std::uint64_t canonical_ref = order_ref;
-            lookup_order(order_ref, order_price, remaining, side, canonical_ref);
+            if (!lookup_order(order_ref, order_price, remaining, side, canonical_ref)) {
+                return make_unknown_order_result(frame_bytes, seq);
+            }
             if (exec_shares >= remaining) erase_order(order_ref);
             else update_order_size(order_ref, remaining - exec_shares);
             return DecodeResult{
@@ -121,7 +130,9 @@ public:
             std::uint8_t side = 0;
             std::uint32_t remaining = 0;
             std::uint64_t canonical_ref = order_ref;
-            lookup_order(order_ref, price_ns, remaining, side, canonical_ref);
+            if (!lookup_order(order_ref, price_ns, remaining, side, canonical_ref)) {
+                return make_unknown_order_result(frame_bytes, seq);
+            }
             const std::uint32_t removed = (cancel_shares >= remaining) ? remaining : cancel_shares;
             if (cancel_shares >= remaining) erase_order(order_ref);
             else update_order_size(order_ref, remaining - cancel_shares);
@@ -142,7 +153,9 @@ public:
             std::uint8_t side = 0;
             std::uint32_t remaining = 0;
             std::uint64_t canonical_ref = order_ref;
-            lookup_order(order_ref, price_ns, remaining, side, canonical_ref);
+            if (!lookup_order(order_ref, price_ns, remaining, side, canonical_ref)) {
+                return make_unknown_order_result(frame_bytes, seq);
+            }
             erase_order(order_ref);
             return DecodeResult{.status = DecodeStatus::Ok,
                                 .bytes_consumed = frame_bytes,
@@ -163,9 +176,11 @@ public:
             std::uint32_t old_size = 0;
             std::uint8_t side = 0;
             std::uint64_t canonical_ref = orig_ref;
-            lookup_order(orig_ref, old_px, old_size, side, canonical_ref);
+            if (!lookup_order(orig_ref, old_px, old_size, side, canonical_ref)) {
+                return make_unknown_order_result(frame_bytes, seq);
+            }
             erase_order(orig_ref);
-            track_order(new_ref, canonical_ref, price_ns, shares, side);
+            const bool tracked = track_order(new_ref, canonical_ref, price_ns, shares, side);
             auto env = make_equity_env(locate, seq, exch_ts, nic_ingest_ts_ns,
                                        canonical_ref, price_ns, shares, side, /*action=*/1);
             env.header.msg_type = md::hotpath::MsgType::EquityL3Replace;
@@ -178,10 +193,12 @@ public:
                 .size = shares,
                 .side = side,
             });
+            if (!tracked) env.header.flags |= md::hotpath::kFlagStale;
             return DecodeResult{
                 .status = DecodeStatus::Ok,
                 .bytes_consumed = frame_bytes,
                 .envelope = env,
+                .order_table_full = !tracked,
             };
         }
 
@@ -204,12 +221,38 @@ private:
         bool deleted{false};
     };
 
-    void track_order(std::uint64_t order_ref,
+    [[nodiscard]] DecodeResult make_unknown_order_result(std::size_t frame_bytes,
+                                                         std::uint64_t seq) noexcept {
+        ++unknown_order_events_;
+        DecodeResult skipped{};
+        skipped.status = DecodeStatus::UnsupportedMessage;
+        skipped.bytes_consumed = frame_bytes;
+        skipped.envelope.header.venue_seq = seq;
+        skipped.unknown_order = true;
+        return skipped;
+    }
+
+    bool track_order(std::uint64_t order_ref,
                      std::uint64_t canonical_ref,
                      std::int64_t price_ns,
                      std::uint32_t size,
                      std::uint8_t side) noexcept {
         const auto idx = order_ref % kTableCapacity;
+        for (std::size_t i = 0; i < kMaxProbe; ++i) {
+            auto& existing = orders_[(idx + i) % kTableCapacity];
+            if (!existing.occupied && !existing.deleted) break;
+            if (existing.occupied && existing.order_ref == order_ref) {
+                existing.canonical_ref = canonical_ref;
+                existing.price_ns = price_ns;
+                existing.remaining_size = size;
+                existing.side = side;
+                return true;
+            }
+        }
+        if (active_orders_ >= MaxActiveOrders) {
+            ++order_table_overflows_;
+            return false;
+        }
         std::size_t tombstone = kTableCapacity;
         for (std::size_t i = 0; i < kMaxProbe; ++i) {
             auto& s = orders_[(idx + i) % kTableCapacity];
@@ -222,17 +265,20 @@ private:
                 if (tombstone == kTableCapacity) tombstone = (idx + i) % kTableCapacity;
                 auto& dest = orders_[tombstone];
                 dest = OrderSlot{order_ref, canonical_ref, price_ns, size, side, true, false};
-                return;
+                ++active_orders_;
+                return true;
             }
         }
         if (tombstone != kTableCapacity) {
             orders_[tombstone] = OrderSlot{order_ref, canonical_ref, price_ns, size, side, true, false};
-            return;
+            ++active_orders_;
+            return true;
         }
         ++order_table_overflows_;
+        return false;
     }
 
-    void lookup_order(std::uint64_t order_ref,
+    bool lookup_order(std::uint64_t order_ref,
                       std::int64_t& out_px,
                       std::uint32_t& out_size,
                       std::uint8_t& out_side,
@@ -240,15 +286,16 @@ private:
         const auto idx = order_ref % kTableCapacity;
         for (std::size_t i = 0; i < kMaxProbe; ++i) {
             const auto& s = orders_[(idx + i) % kTableCapacity];
-            if (!s.occupied && !s.deleted) return;
+            if (!s.occupied && !s.deleted) return false;
             if (s.occupied && s.order_ref == order_ref) {
                 out_px = s.price_ns;
                 out_size = s.remaining_size;
                 out_side = s.side;
                 out_canonical_ref = s.canonical_ref;
-                return;
+                return true;
             }
         }
+        return false;
     }
 
     void update_order_size(std::uint64_t order_ref, std::uint32_t size) noexcept {
@@ -271,6 +318,7 @@ private:
             if (s.occupied && s.order_ref == order_ref) {
                 s.occupied = false;
                 s.deleted = true;
+                if (active_orders_ > 0) --active_orders_;
                 return;
             }
         }
@@ -307,6 +355,8 @@ private:
     std::uint64_t next_seq_;
     std::array<OrderSlot, kTableCapacity> orders_{};
     std::uint64_t order_table_overflows_{0};
+    std::uint64_t unknown_order_events_{0};
+    std::size_t active_orders_{0};
 };
 
 }  // namespace md::adapters

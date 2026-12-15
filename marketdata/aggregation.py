@@ -38,6 +38,7 @@ class AggregationConfig:
     calendar: str = "XNYS"
     timezone: str = "America/New_York"
     timestamp_mode: str = "exchange_time_of_day_ns"
+    session_date: date | None = None
     session_open: str | None = None
     session_close: str | None = None
     as_of: datetime | None = None
@@ -89,9 +90,8 @@ def aggregate_execution_events(
 ) -> AdapterResult:
     """Build OHLCV/VWAP bars from canonical equity execution messages.
 
-    ITCH exchange timestamps are nanoseconds since local midnight. Ingest wall-clock
-    time supplies the session date; configurable exchange timezone/calendar rules
-    then determine whether the execution belongs to the regular market session.
+    ITCH exchange timestamps are nanoseconds since local midnight. Callers must supply
+    the capture's session date so replayed data cannot inherit the current ingest date.
     """
     if config.timestamp_mode not in {"exchange_time_of_day_ns", "epoch_ns"}:
         raise ValueError("timestamp_mode must be exchange_time_of_day_ns or epoch_ns")
@@ -127,12 +127,14 @@ def aggregate_execution_events(
             if price_ns <= 0 or size <= 0:
                 raise ValueError("execution price and size must be positive")
             exchange_ns = int(row["exchange_ts_ns"])
-            ingest_ns = int(row["ingest_ts_ns"])
             if config.timestamp_mode == "exchange_time_of_day_ns":
-                if not 0 <= exchange_ns < NANOSECONDS_PER_DAY or ingest_ns <= 0:
-                    raise ValueError("invalid time-of-day or ingest timestamp")
-                ingest_time = _ns_to_datetime(ingest_ns).astimezone(zone)
-                local_midnight = datetime.combine(ingest_time.date(), time.min, tzinfo=zone)
+                if not 0 <= exchange_ns < NANOSECONDS_PER_DAY:
+                    raise ValueError("invalid time-of-day timestamp")
+                if config.session_date is None:
+                    raise ValueError(
+                        "session_date is required for time-of-day timestamps, including replays"
+                    )
+                local_midnight = datetime.combine(config.session_date, time.min, tzinfo=zone)
                 timestamp_ns = _datetime_to_ns(local_midnight) + exchange_ns
             else:
                 timestamp_ns = exchange_ns

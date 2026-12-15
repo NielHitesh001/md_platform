@@ -117,6 +117,24 @@ def _make_execution_feed_packet(sequence: int) -> bytes:
     )
 
 
+def _make_replace_feed_packet(sequence: int, old_order: int, new_order: int) -> bytes:
+    body = bytearray(35)
+    body[0] = ord("U")
+    body[1:3] = (77).to_bytes(2, "big")
+    body[5:11] = (34_201_500_000_000).to_bytes(6, "big")
+    body[11:19] = old_order.to_bytes(8, "big")
+    body[19:27] = new_order.to_bytes(8, "big")
+    body[27:31] = (10).to_bytes(4, "big")
+    body[31:35] = (1_510_000).to_bytes(4, "big")
+    return (
+        b"NASDAQTEST"
+        + sequence.to_bytes(8, "big")
+        + (1).to_bytes(2, "big")
+        + (35).to_bytes(2, "big")
+        + body
+    )
+
+
 def _read_metrics(port: int) -> str:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=1) as response:
         return response.read().decode("utf-8")
@@ -253,7 +271,8 @@ def test_runtime_archives_a_live_feed_segment_to_s3(
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
             sender.sendto(_make_feed_packet(1000), ("127.0.0.1", feed_port))
-            sender.sendto(_make_execution_feed_packet(1000), ("127.0.0.1", feed_port))
+            sender.sendto(_make_replace_feed_packet(1001, 1000, 1001), ("127.0.0.1", feed_port))
+            sender.sendto(_make_execution_feed_packet(1001), ("127.0.0.1", feed_port))
 
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -273,10 +292,10 @@ def test_runtime_archives_a_live_feed_segment_to_s3(
         assert len(objects) == 1, archived
         obj = client.get_object(Bucket=bucket, Key=objects[0]["Key"])
         body = obj["Body"].read()
-        assert len(body) == 272
+        assert len(body) == 400
         assert body[:8] == b"MDSEG1\r\n"
         assert body[8:12] == bytes((1, 1, 128, 0))
-        assert body[12:16] == b"\x02\x00\x00\x00"
+        assert body[12:16] == b"\x03\x00\x00\x00"
 
         from marketdata.adapters.cpp_segment_adapter import CppSegmentAdapter
         from marketdata.cli import main as marketdata_main
@@ -312,6 +331,8 @@ def test_runtime_archives_a_live_feed_segment_to_s3(
             objects[0]["Key"],
             "--endpoint-url",
             endpoint,
+            "--session-date",
+            "2024-01-03",
             "--export-dir",
             str(export_dir),
         ]
@@ -337,25 +358,28 @@ def test_runtime_archives_a_live_feed_segment_to_s3(
         with MarketDataStore(database) as store:
             store.init_schema()
             event_rows = store.query_pl(
-                "SELECT message_type, instrument_id, ingest_ts_ns FROM marketdata_events"
+                "SELECT message_type, instrument_id, ingest_ts_ns, payload_hex "
+                "FROM marketdata_events ORDER BY event_index"
             )
             bars = store.query_pl(
                 "SELECT open, high, low, close, volume, trade_count, vwap, is_partial "
                 "FROM prices_daily_aggregated"
             )
             checkpoint = store.get_recovery_checkpoint(objects[0]["Key"])
-        assert event_rows.height == 2
-        # The receive timestamp is a wall-clock epoch value, not a monotonic
-        # duration; aggregation uses its local date for ITCH time-of-day.
+        assert event_rows.height == 3
+        assert event_rows["message_type"].to_list() == [1, 4, 1]
+        assert len(bytes.fromhex(event_rows["payload_hex"][1])) == 40
+        # The receive timestamp is a wall-clock epoch value. Replay aggregation
+        # uses the explicit capture session date supplied to the CLI.
         assert all(int(value) > 1_000_000_000_000_000_000 for value in event_rows["ingest_ts_ns"])
         assert bars.height == 1
         bar = bars.row(0, named=True)
-        assert bar["open"] == bar["high"] == bar["low"] == bar["close"] == 150.0
+        assert bar["open"] == bar["high"] == bar["low"] == bar["close"] == 151.0
         assert bar["volume"] == 10
         assert bar["trade_count"] == 1
-        assert bar["vwap"] == 150.0
+        assert bar["vwap"] == 151.0
         assert checkpoint is not None
-        assert checkpoint["events_processed"] == 2
+        assert checkpoint["events_processed"] == 3
         cache = parquet_dir / "cpp_s3" / "marketdata_events"
         assert (cache / "segment_000000000001.mdseg.parquet").is_file()
         assert (

@@ -63,7 +63,7 @@ def as_of(
         return store.query_pl(sql, params)
 
     if table == "macro_series":
-        clauses = ["released_at <= ?"]
+        clauses = ["released_at <= ?", "COALESCE(release_timing_unknown, FALSE) = FALSE"]
         params = [ts_utc]
         if series_id is not None:
             clauses.append("series_id = ?")

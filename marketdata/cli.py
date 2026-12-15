@@ -36,6 +36,7 @@ def _process_s3_segment(
     session_open: str | None,
     session_close: str | None,
     as_of: datetime | None,
+    session_date: date | None = None,
 ) -> int:
     result = CppSegmentAdapter().fetch(s3, bucket, key)
     digest = str(result.metadata["segment_sha256"])
@@ -55,6 +56,7 @@ def _process_s3_segment(
             calendar=calendar,
             timezone=timezone,
             timestamp_mode=timestamp_mode,
+            session_date=session_date,
             session_open=session_open,
             session_close=session_close,
             as_of=as_of,
@@ -166,6 +168,12 @@ def build_parser() -> argparse.ArgumentParser:
         )
         command.add_argument("--session-open", default=None)
         command.add_argument("--session-close", default=None)
+        command.add_argument(
+            "--session-date",
+            type=date.fromisoformat,
+            default=None,
+            help="Exchange session date for time-of-day captures (required for replay aggregation)",
+        )
         command.add_argument("--as-of", default=None)
 
     segment_p = sub.add_parser(
@@ -269,6 +277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "timestamp_mode": args.timestamp_mode,
                 "session_open": args.session_open,
                 "session_close": args.session_close,
+                "session_date": args.session_date,
                 "as_of": as_of,
             }
             if args.command == "process-s3-segment":

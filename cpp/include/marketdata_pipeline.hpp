@@ -235,6 +235,20 @@ public:
         }
     }
 
+    // Unsupported ITCH messages still consume venue sequence numbers. Advance
+    // arbitration without manufacturing a market-data event or a false gap.
+    void on_skipped_sequence(std::uint64_t venue_seq, std::uint8_t line_flag) noexcept {
+        const auto life = control_.lifecycle();
+        if (life == md::control::PlatformLifecycleState::Draining ||
+            life == md::control::PlatformLifecycleState::Stopped) return;
+        (void)poll_recovery_updates();
+        if (!sequence_initialized_) {
+            arbitrator_.reset(venue_seq);
+            sequence_initialized_ = true;
+        }
+        (void)arbitrator_.on_packet(venue_seq, line_flag);
+    }
+
 private:
     static constexpr std::size_t kReorderCapacity = 64;
     static constexpr std::uint64_t kResyncDistance = 1'000'000;
@@ -323,10 +337,11 @@ private:
         }
         if (arb_res == md::hotpath::ArbResult::GapDetected) [[unlikely]] {
             alerts_.on_sequence_gap();
-            recovery_tracker_.mark_venue_stale(prev_expected, env.header.venue_seq - 1);
+            recovery_tracker_.mark_stale(
+                env.header.instrument_id, prev_expected, env.header.venue_seq - 1);
             (void)replay_client_.request_replay(md::recovery::ReplayRequest{
                 .venue_id = venue_id_,
-                .instrument_id = 0,
+                .instrument_id = env.header.instrument_id,
                 .from_seq = prev_expected,
                 .to_seq = env.header.venue_seq - 1,
             });
@@ -565,6 +580,18 @@ public:
 
     [[nodiscard]] const md::hotpath::MultiHopLatencyTracker& latency_tracker() const noexcept {
         return hops_;
+    }
+
+    [[nodiscard]] const md::hotpath::ABArbitrator& arbitrator() const noexcept {
+        return arbitrator_;
+    }
+
+    [[nodiscard]] std::uint64_t archive_push_failures() const noexcept {
+        std::uint64_t total = 0;
+        for (const auto& partition : partitions_) {
+            total += partition.fanout_metrics().archive_push_failures;
+        }
+        return total;
     }
 
     [[nodiscard]] md::control::HealthStatus health_status() const noexcept {
