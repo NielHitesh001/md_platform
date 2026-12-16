@@ -160,6 +160,8 @@ def test_fred_requests_initial_release_vintage(monkeypatch) -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.params.get("output_type") == "4"
+        assert request.url.params.get("realtime_start") == "1776-07-04"
+        assert request.url.params.get("realtime_end") == "9999-12-31"
         return httpx.Response(
             200,
             json={

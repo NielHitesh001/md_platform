@@ -72,6 +72,9 @@ class FredAdapter(BaseAdapter):
                     "file_type": "json",
                     # FRED output type 4 returns each observation's initial release vintage.
                     "output_type": 4,
+                    # Avoid FRED's default as-of-today date, which can have no vintage.
+                    "realtime_start": "1776-07-04",
+                    "realtime_end": "9999-12-31",
                 }
                 if observation_start is not None:
                     params["observation_start"] = observation_start.isoformat()

@@ -18,13 +18,14 @@ Hosted CI passed on commit `1b71f05`: Linux GCC 13 strict build, all C++
 regressions including affinity and allocator coverage, ASan, UBSan, TSan,
 clang-tidy, Python pytest, Ruff, ShellCheck, plus the macOS strict build and
 C++ regressions. See [run 49699761682](https://github.com/NielHitesh001/md_platform/actions/runs/49699761682).
-FRED documentation confirms `output_type=4` is initial-release-only and returns
-date-based vintages; `_vintage_end_of_day` uses UTC end-of-day as a conservative
-point-in-time boundary, not an exact publication instant. The opt-in live test
-now compares initial-release rows against point-in-time API responses at the
-same vintage date; it needs `FRED_API_KEY` to run. A production Nasdaq
-session/re-request endpoint, remote S3 test bucket, and SEC_USER_AGENT are also
-not configured.
+The live FRED check passed for CPIAUCSL observations from January through March
+2024: all three `output_type=4` initial-release values matched `output_type=1`
+responses at their respective vintage dates. The adapter explicitly requests
+the full real-time range because FRED's default as-of-today period can fail on a
+date without a vintage. FRED provides date-only vintage information, so
+`_vintage_end_of_day` remains a conservative UTC boundary rather than an exact
+publication instant. A production Nasdaq session/re-request endpoint, remote
+S3 test bucket, and SEC_USER_AGENT are still not configured.
 
 The current work is on the pushed temporary branch
 codex/pending-market-data-ci, based on a checkout that is 11 commits behind
@@ -43,8 +44,8 @@ Legacy rows keep a nullable close timestamp and the prior PIT behavior.
 The current real-S3 transport was rechecked against Moto: all three tests in
 `tests/test_s3_transport.py` passed, including signed PUT/HEAD/GET and runtime
 archival. AWS or another remote object store remains unverified because no test
-bucket or credentials are configured. SEC ingestion requires `SEC_USER_AGENT`;
-FRED vintage validation requires a key that is absent in this workspace. SEC
+bucket or credentials are configured. SEC ingestion requires `SEC_USER_AGENT`.
+The live FRED vintage comparison has passed. SEC
 `filed_at` uses the filing header's Eastern-time acceptance stamp converted to
 UTC; the conversion and missing-header behavior have adapter tests, while live
 SEC endpoint validation still needs `SEC_USER_AGENT`.
@@ -174,4 +175,4 @@ This report records implementation state and verification boundaries. It does no
 
 ## Remaining production work
 
-Remaining work includes live FRED provider-vintage comparison, SEC live-ingestion validation, remote S3 verification, and production venue replay qualification. The platform is not production-qualified.
+Remaining external qualification includes SEC live-ingestion validation, remote S3 verification, and production venue replay. The FRED initial-release/vintage comparison passed; the platform is not production-qualified.

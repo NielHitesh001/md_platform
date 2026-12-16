@@ -27,9 +27,12 @@ def test_live_fred_initial_release_matches_point_in_time_vintage() -> None:
     config = MarketDataConfig()
     assert config.fred_api_key is not None
     series_id = "CPIAUCSL"
-    result = FredAdapter(config).fetch(
-        [series_id], observation_start=date(2024, 1, 1), observation_end=date(2024, 3, 1)
-    )
+    try:
+        result = FredAdapter(config).fetch(
+            [series_id], observation_start=date(2024, 1, 1), observation_end=date(2024, 3, 1)
+        )
+    except RuntimeError as exc:
+        pytest.fail(f"Live FRED request failed: {exc}", pytrace=False)
     assert result.data.height > 0
     assert result.source == "fred"
 
@@ -38,22 +41,25 @@ def test_live_fred_initial_release_matches_point_in_time_vintage() -> None:
         for row in result.data.iter_rows(named=True):
             vintage_date = row["released_at"].date().isoformat()
             observation_date = row["observation_date"].isoformat()
-            response = get_with_retry(
-                client,
-                f"{config.fred_base_url}/series/observations",
-                params={
-                    "series_id": series_id,
-                    "api_key": api_key,
-                    "file_type": "json",
-                    "output_type": 1,
-                    "realtime_start": vintage_date,
-                    "realtime_end": vintage_date,
-                    "observation_start": observation_date,
-                    "observation_end": observation_date,
-                },
-                max_retries=config.max_retries,
-                backoff_base_seconds=config.backoff_base_seconds,
-            )
+            try:
+                response = get_with_retry(
+                    client,
+                    f"{config.fred_base_url}/series/observations",
+                    params={
+                        "series_id": series_id,
+                        "api_key": api_key,
+                        "file_type": "json",
+                        "output_type": 1,
+                        "realtime_start": vintage_date,
+                        "realtime_end": vintage_date,
+                        "observation_start": observation_date,
+                        "observation_end": observation_date,
+                    },
+                    max_retries=config.max_retries,
+                    backoff_base_seconds=config.backoff_base_seconds,
+                )
+            except RuntimeError as exc:
+                pytest.fail(f"Live FRED vintage request failed: {exc}", pytrace=False)
             matches = [
                 observation
                 for observation in response.json().get("observations", [])

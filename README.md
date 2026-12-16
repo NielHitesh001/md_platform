@@ -83,7 +83,7 @@ To run the service in the foreground, start it separately; it keeps running unti
 
 ## Python Analytical Store (`marketdata`)
 
-A local, single-machine market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic. It includes point-in-time queries, split and optional dividend price adjustments, SEC company-facts ingestion, a current SEC listing resolver, and DuckDB/Parquet partition compaction. SEC `filed_at` values now come from the accession-specific filing header; live SEC validation still needs an identifying user agent. FRED initial-release dates need comparison against provider vintages.
+A local, single-machine market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic. It includes point-in-time queries, split and optional dividend price adjustments, SEC company-facts ingestion, a current SEC listing resolver, and DuckDB/Parquet partition compaction. SEC `filed_at` values now come from the accession-specific filing header; live SEC validation still needs an identifying user agent. FRED initial-release values have been compared with provider vintages for CPIAUCSL observations from January through March 2024.
 
 ## Why Polars
 
@@ -157,7 +157,7 @@ uv run ruff check .
    - `macro_series`: returns only rows with `released_at <= ts`, selecting the latest release per `(series_id, observation_date)`.
    - `index_membership` / `securities`: filters by `start_date <= ts.date() <= end_date` (or `valid_from` / `valid_to`, where `NULL` means open-ended).
    - `prices_daily`: filters by `date <= ts.date()`, `session_close <= ts` when present, and `ingested_at <= ts`. New CSV and Tiingo bars derive session closes from the configured exchange calendar or a per-security exchange map; legacy rows without `session_close` retain the prior date/ingestion-time rule.
-3. **FRED release timestamps**: The adapter requests FRED output type 4 (initial releases) and uses its `realtime_start` vintage date at `23:59:59Z`. This avoids assigning a revision to the initial release, but FRED returns a date rather than an intraday publication time. Comparison against ALFRED/provider vintage data is still pending, so this is a conservative date-level point-in-time rule.
+3. **FRED release timestamps**: The adapter requests FRED output type 4 (initial releases) with an explicit full real-time window and uses its `realtime_start` vintage date at `23:59:59Z`. Live CPIAUCSL values for January–March 2024 matched output type 1 at each initial vintage. FRED returns a date rather than an intraday publication time, so the timestamp remains a conservative date-level point-in-time rule.
 4. **Raw prices vs. adjustments**: `prices_daily` stores raw OHLCV bars. `corporate_actions` stores splits (`value = new_shares / old_shares`, e.g. `4.0` for a 4-for-1 split), dividends, and mergers. Use `adjust_prices(prices_df, actions_df)` for split-adjusted prices; pass `include_dividends=True` to also derive `total_return_adj_*` columns using backward dividend factors. Dividend adjustment requires a previous close in the supplied price history for every included dividend action.
 5. **No silent drops**: Invalid rows during adapter parsing or `validate` checks are logged to `quality_log` with `table_name`, `rule_name`, `offending_key`, `reason`, and `logged_at`.
 6. **Idempotent ingestion**: Loaders deduplicate by primary key and perform transactional `DELETE + INSERT` upserts so rerunning the same load produces the same database state.
