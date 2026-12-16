@@ -14,10 +14,10 @@ all 1,000 sequences across 9 simulated drops; the worker migration regression
 also passed locally. Runtime endpoint keys are replay_server_ip, replay_port,
 and replay_session.
 
-Hosted Linux validation passed on commit `31685ae`: GCC 13 strict build, all
-C++ regressions including affinity and allocator coverage, ASan, UBSan, TSan,
-clang-tidy, Python pytest, Ruff, and ShellCheck. The run is
-[49621855308](https://github.com/NielHitesh001/md_platform/actions/runs/49621855308).
+Hosted CI passed on commit `1b71f05`: Linux GCC 13 strict build, all C++
+regressions including affinity and allocator coverage, ASan, UBSan, TSan,
+clang-tidy, Python pytest, Ruff, ShellCheck, plus the macOS strict build and
+C++ regressions. See [run 49699761682](https://github.com/NielHitesh001/md_platform/actions/runs/49699761682).
 FRED documentation confirms `output_type=4` is initial-release-only and returns
 date-based vintages; `_vintage_end_of_day` uses UTC end-of-day as a conservative
 point-in-time boundary, not an exact publication instant. The opt-in live test

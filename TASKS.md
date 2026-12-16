@@ -22,7 +22,7 @@
 - [x] ~~Exchange-specific close timestamps~~ (2026-12-15)
 - [x] ~~Local SigV4 S3 transport verification against Moto~~ (2026-12-15)
 - [x] ~~Per-partition worker implementation and local migration regression~~ (2026-12-16)
-- [x] ~~Hosted Linux verification for partition workers and replay~~ (2026-12-16; GCC 13 strict build, regression/affinity/allocator suite, ASan, UBSan, TSan, clang-tidy, pytest, Ruff, and ShellCheck; [run 49621855308](https://github.com/NielHitesh001/md_platform/actions/runs/49621855308))
+- [x] ~~Hosted CI verification for partition workers, replay, and SEC timestamp changes~~ (2026-12-16; Linux GCC 13 strict build, C++ regression/affinity/allocator suite, ASan, UBSan, TSan, clang-tidy, pytest, Ruff, ShellCheck, and macOS build/regressions all passed; [run 49699761682](https://github.com/NielHitesh001/md_platform/actions/runs/49699761682))
 - [x] ~~Use original SEC filing headers for exact acceptance timestamps~~ (header-based `filed_at`, Eastern-to-UTC conversion, and missing-header handling covered by adapter tests)
 - [x] ~~Closed-loop MoldUDP64 recovery with local UDP replay server~~ (2026-12-16; production venue check pending)
 - [x] ~~Decision to leave scrubbed local paths in shared Git history~~ (2026-12-15)
