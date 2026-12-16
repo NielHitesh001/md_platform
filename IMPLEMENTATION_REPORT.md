@@ -14,10 +14,10 @@ all 1,000 sequences across 9 simulated drops; the worker migration regression
 also passed locally. Runtime endpoint keys are replay_server_ip, replay_port,
 and replay_session.
 
-Hosted CI passed on commit `1b71f05`: Linux GCC 13 strict build, all C++
+Hosted CI passed on commit `0e9e844`: Linux GCC 13 strict build, all C++
 regressions including affinity and allocator coverage, ASan, UBSan, TSan,
 clang-tidy, Python pytest, Ruff, ShellCheck, plus the macOS strict build and
-C++ regressions. See [run 49699761682](https://github.com/NielHitesh001/md_platform/actions/runs/49699761682).
+C++ regressions. See [run 49702715112](https://github.com/NielHitesh001/md_platform/actions/runs/49702715112).
 The live FRED check passed for CPIAUCSL observations from January through March
 2024: all three `output_type=4` initial-release values matched `output_type=1`
 responses at their respective vintage dates. The adapter explicitly requests
