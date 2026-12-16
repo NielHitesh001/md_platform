@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import polars as pl
@@ -43,19 +45,39 @@ def _normalize_cik(raw: object) -> str:
     return text.zfill(10)
 
 
-def _parse_accepted_at(raw: object) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
+_ACCEPTANCE_HEADER_PATTERN = re.compile(
+    r"(?:<|&lt;)ACCEPTANCE-DATETIME(?:>|&gt;)\s*(\d{14})",
+    re.IGNORECASE,
+)
+_ACCESSION_PATTERN = re.compile(r"\d{10}-\d{2}-\d{6}")
+
+
+def _parse_acceptance_header(raw_text: str) -> datetime | None:
+    """Parse the SEC submission header's Eastern local acceptance time as UTC."""
+    match = _ACCEPTANCE_HEADER_PATTERN.search(raw_text)
+    if match is None:
         return None
     try:
-        value = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        accepted_local = datetime.strptime(match.group(1), "%Y%m%d%H%M%S").replace(
+            tzinfo=ZoneInfo("America/New_York")
+        )
     except ValueError:
         return None
-    if value.tzinfo is None:
-        return None
-    return value.astimezone(UTC)
+    return accepted_local.astimezone(UTC)
 
 
-class _SecJsonClient:
+def _filing_header_url(config: MarketDataConfig, cik: str, accession: str) -> str:
+    if _ACCESSION_PATTERN.fullmatch(accession) is None:
+        raise ValueError(f"invalid SEC accession number: {accession!r}")
+    directory_cik = str(int(cik))
+    accession_directory = accession.replace("-", "")
+    return (
+        f"{config.sec_archives_base_url.rstrip('/')}/{directory_cik}/"
+        f"{accession_directory}/{accession}-index-headers.html"
+    )
+
+
+class _SecHttpClient:
     """Declared-user-agent HTTP client with SEC fair-access pacing."""
 
     def __init__(
@@ -77,7 +99,7 @@ class _SecJsonClient:
         if self._owns_client and self._client is not None:
             self._client.close()
 
-    def get_json(self, url: str) -> dict[str, Any]:
+    def _get_response(self, url: str) -> httpx.Response:
         user_agent = self.config.sec_user_agent
         if not user_agent:
             raise ValueError(
@@ -99,6 +121,13 @@ class _SecJsonClient:
             sleep_fn=self._sleep_fn,
         )
         self._last_request_at = self._clock()
+        return response
+
+    def get_text(self, url: str) -> str:
+        return self._get_response(url).text
+
+    def get_json(self, url: str) -> dict[str, Any]:
+        response = self._get_response(url)
         payload = response.json()
         if not isinstance(payload, dict):
             raise RuntimeError("SEC returned a JSON response with an unexpected shape")
@@ -130,7 +159,7 @@ class SecSecurityMasterAdapter(BaseAdapter):
         SEC directory identifies reporting entities, not individual share-class IDs.
         The result is a current snapshot; it does not infer listing start/end dates.
         """
-        http = _SecJsonClient(
+        http = _SecHttpClient(
             self.config,
             client=self._client,
             sleep_fn=self._sleep_fn,
@@ -200,13 +229,13 @@ class SecSecurityMasterAdapter(BaseAdapter):
 
 
 class SecEdgarFundamentalsAdapter(BaseAdapter):
-    """Fetch mapped standard-taxonomy XBRL facts with filing acceptance times.
+    """Fetch mapped standard-taxonomy XBRL facts with filing-header acceptance times.
 
     ``securities`` maps canonical security IDs to CIKs. ``metrics`` maps canonical
     metric names to ``taxonomy:tag[:unit]`` specifications, for example
     ``{"revenue": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax:USD"}``.
-    Facts without an exact SEC acceptance timestamp are reported as issues and
-    omitted instead of assigning an approximate filing time.
+    Filing header timestamps are interpreted in America/New_York and converted to
+    UTC. Facts without a parseable header timestamp are reported and omitted.
     """
 
     source_name = "sec"
@@ -251,7 +280,7 @@ class SecEdgarFundamentalsAdapter(BaseAdapter):
                 )
             concepts[metric] = (parts[0], parts[1], parts[2] if len(parts) == 3 else None)
 
-        http = _SecJsonClient(
+        http = _SecHttpClient(
             self.config,
             client=self._client,
             sleep_fn=self._sleep_fn,
@@ -260,18 +289,12 @@ class SecEdgarFundamentalsAdapter(BaseAdapter):
         rows: list[dict[str, object]] = []
         issues: list[QualityIssue] = []
         rows_read = 0
+        acceptance_cache: dict[str, tuple[datetime | None, str | None]] = {}
+        reported_acceptance_issues: set[tuple[str, str]] = set()
         try:
             for security_id, raw_cik in securities.items():
                 cik = _normalize_cik(raw_cik)
                 prefix = self.config.sec_data_base_url.rstrip("/")
-                submissions = http.get_json(f"{prefix}/submissions/CIK{cik}.json")
-                filing_times = _filing_acceptance_times(submissions)
-                for file_info in submissions.get("filings", {}).get("files", []):
-                    name = file_info.get("name") if isinstance(file_info, dict) else None
-                    if isinstance(name, str) and name.endswith(".json"):
-                        historic = http.get_json(f"{prefix}/submissions/{name}")
-                        filing_times.update(_filing_acceptance_times(historic))
-
                 facts_payload = http.get_json(f"{prefix}/api/xbrl/companyfacts/CIK{cik}.json")
                 all_facts = facts_payload.get("facts", {})
                 for metric, (taxonomy, tag, selected_unit) in concepts.items():
@@ -316,17 +339,36 @@ class SecEdgarFundamentalsAdapter(BaseAdapter):
                                 continue
                             if period_end and fact_end > period_end:
                                 continue
-                            accepted_at = filing_times.get(accession)
-                            if accepted_at is None:
-                                issues.append(
-                                    QualityIssue(
-                                        table_name="fundamentals",
-                                        rule_name="sec_acceptance_time_missing",
-                                        offending_key=f"{security_id}|{accession}|{metric}",
-                                        reason="SEC submissions data did not include an exact "
-                                        "acceptanceDateTime for this accession",
+                            if accession not in acceptance_cache:
+                                try:
+                                    header_text = http.get_text(
+                                        _filing_header_url(self.config, cik, accession)
                                     )
-                                )
+                                except RuntimeError as exc:
+                                    acceptance_cache[accession] = (None, str(exc))
+                                else:
+                                    accepted_at = _parse_acceptance_header(header_text)
+                                    reason = (
+                                        None
+                                        if accepted_at is not None
+                                        else "SEC filing header did not include a parseable "
+                                        "ACCEPTANCE-DATETIME"
+                                    )
+                                    acceptance_cache[accession] = (accepted_at, reason)
+                            accepted_at, acceptance_error = acceptance_cache[accession]
+                            if accepted_at is None:
+                                issue_key = (security_id, accession)
+                                if issue_key not in reported_acceptance_issues:
+                                    issues.append(
+                                        QualityIssue(
+                                            table_name="fundamentals",
+                                            rule_name="sec_acceptance_header_missing",
+                                            offending_key=f"{security_id}|{accession}",
+                                            reason=acceptance_error
+                                            or "SEC acceptance time is missing",
+                                        )
+                                    )
+                                    reported_acceptance_issues.add(issue_key)
                                 continue
                             value = float(fact["val"])
                             if not (float("-inf") < value < float("inf")):
@@ -377,15 +419,3 @@ class SecEdgarFundamentalsAdapter(BaseAdapter):
             ),
             metadata={"taxonomy_concepts": len(concepts), "forms": list(forms)},
         )
-
-
-def _filing_acceptance_times(payload: dict[str, Any]) -> dict[str, datetime]:
-    recent = payload.get("filings", {}).get("recent", {})
-    accessions = recent.get("accessionNumber", [])
-    accepted_values = recent.get("acceptanceDateTime", [])
-    result: dict[str, datetime] = {}
-    for accession, accepted in zip(accessions, accepted_values, strict=False):
-        parsed = _parse_accepted_at(accepted)
-        if parsed is not None:
-            result[str(accession)] = parsed
-    return result

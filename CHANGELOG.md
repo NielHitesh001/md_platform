@@ -15,7 +15,7 @@ All notable changes to `md_platform` / `md_runtime` are documented in this file.
 - Added opt-in live-provider smoke tests, clang-tidy configuration/CI, and a macOS C++ CI job alongside Linux sanitizer coverage.
 
 ### Added
-- Added optional total-return dividend adjustment columns, atomic year-partitioned Parquet compaction, SEC company-facts ingestion with submission acceptance timestamps, and an SEC ticker/exchange/CIK directory resolver.
+- Added optional total-return dividend adjustment columns, atomic year-partitioned Parquet compaction, SEC company-facts ingestion with filing-header acceptance timestamps converted from Eastern time to UTC, and an SEC ticker/exchange/CIK directory resolver.
 - Added exchange-calendar session-close timestamps to newly ingested CSV/Tiingo daily bars and point-in-time filtering against those closes.
 - Added bounded per-partition worker queues, worker-safe migration barriers, queue pressure metrics, and upstream backpressure.
 - Connected runtime MoldUDP64 re-request sending and replay response ingestion. Raw packets are merged by sequence before ITCH decoding; local UDP loopback recovery covers simulated packet loss.

@@ -1,12 +1,12 @@
 """Opt-in smoke checks against the live provider APIs; no credentials are stored here."""
 
 import os
-from datetime import date
+from datetime import UTC, date, datetime
 
 import httpx
 import pytest
 
-from marketdata.adapters import FredAdapter, TiingoAdapter
+from marketdata.adapters import FredAdapter, SecEdgarFundamentalsAdapter, TiingoAdapter
 from marketdata.adapters.http import get_with_retry
 from marketdata.config import MarketDataConfig
 
@@ -67,3 +67,18 @@ def test_live_fred_initial_release_matches_point_in_time_vintage() -> None:
             assert row["released_at"].hour == 23
             assert row["released_at"].minute == 59
             assert row["released_at"].second == 59
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not os.getenv("SEC_USER_AGENT"), reason="SEC_USER_AGENT not set")
+def test_live_sec_fundamentals_use_archived_acceptance_header() -> None:
+    result = SecEdgarFundamentalsAdapter().fetch(
+        {"CIK0000320193:AAPL": "0000320193"},
+        {"net_income": "us-gaap:NetIncomeLoss:USD"},
+        forms=("10-K",),
+        period_start=date(2024, 9, 28),
+        period_end=date(2024, 9, 28),
+    )
+    assert result.source == "sec"
+    assert result.data.height > 0
+    assert datetime(2024, 11, 1, 10, 1, 36, tzinfo=UTC) in result.data["filed_at"].to_list()

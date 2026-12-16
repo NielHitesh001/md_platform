@@ -29,6 +29,9 @@ class MarketDataConfig(BaseModel):
     tiingo_base_url: str = Field(default="https://api.tiingo.com")
     fred_base_url: str = Field(default="https://api.stlouisfed.org/fred")
     sec_data_base_url: str = Field(default="https://data.sec.gov")
+    sec_archives_base_url: str = Field(
+        default="https://www.sec.gov/Archives/edgar/data"
+    )
     sec_company_tickers_url: str = Field(
         default="https://www.sec.gov/files/company_tickers_exchange.json"
     )

@@ -34,7 +34,7 @@ origin/main. No PR or history rewrite was created.
 
 The Python store now supports optional backward dividend adjustment, DuckDB
 year-partitioned Parquet compaction with one output file per year, mapped SEC
-company-facts ingestion using the submissions API's acceptance timestamps,
+company-facts ingestion using accession-specific filing-header timestamps,
 SEC ticker/exchange/CIK resolution, and exchange-calendar `session_close`
 timestamps for new CSV/Tiingo price rows.
 The `as_of` query filters those new rows until both close and ingestion time.
@@ -45,8 +45,9 @@ The current real-S3 transport was rechecked against Moto: all three tests in
 archival. AWS or another remote object store remains unverified because no test
 bucket or credentials are configured. SEC ingestion requires `SEC_USER_AGENT`;
 FRED vintage validation requires a key that is absent in this workspace. SEC
-acceptance timestamps also need comparison against original filing headers before
-they are relied on as exact point-in-time instants.
+`filed_at` uses the filing header's Eastern-time acceptance stamp converted to
+UTC; the conversion and missing-header behavior have adapter tests, while live
+SEC endpoint validation still needs `SEC_USER_AGENT`.
 
 Hosted run [49607732744](https://github.com/NielHitesh001/md_platform/actions/runs/49607732744)
 at `5088b4f` passed the Linux C++ build, regression suite (including OS-affinity
@@ -173,4 +174,4 @@ This report records implementation state and verification boundaries. It does no
 
 ## Remaining production work
 
-Remaining work includes live FRED provider-vintage comparison, SEC acceptance-time audit and live-ingestion validation, remote S3 verification, and production venue replay qualification. The platform is not production-qualified.
+Remaining work includes live FRED provider-vintage comparison, SEC live-ingestion validation, remote S3 verification, and production venue replay qualification. The platform is not production-qualified.

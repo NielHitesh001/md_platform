@@ -1,7 +1,7 @@
 # Future Ideas (TODO)
 
 - ~~Total-return dividend adjustment mode in `adjust_prices`.~~ Implemented with backward dividend factors; invalid or insufficient prior-close inputs fail explicitly.
-- ~~SEC EDGAR XBRL fundamentals ingestion.~~ Mapped company-facts ingestion uses submissions acceptance timestamps; live timestamp comparison against original filing headers remains pending.
+- ~~SEC EDGAR XBRL fundamentals ingestion.~~ Mapped company-facts ingestion uses original filing-header acceptance times, converted from Eastern time to UTC; live endpoint validation still needs `SEC_USER_AGENT`.
 - ~~DuckDB/Parquet partition compaction.~~ `marketdata compact-parquet` publishes year partitions to a new directory.
 - ~~Exchange-specific daily close timestamps.~~ CSV/Tiingo ingestion derives nullable `session_close` values from exchange calendars; point-in-time queries apply close and ingestion-time filters.
 - ~~Automated securities-master resolution.~~ Added current SEC ticker/exchange/CIK lookup; FIGI/ISIN mapping and historical listing dates are outside this source.
@@ -9,6 +9,6 @@
 - ~~Per-partition runtime worker threads.~~ Bounded worker queues, configured Linux CPU affinity, migration barriers, and queue-pressure metrics are implemented; Linux regression, affinity, allocator, ASan, UBSan, TSan, and clang-tidy checks passed on commit `31685ae`.
 - ~~Live MoldUDP64 replay/recovery implementation.~~ Runtime sends UDP re-requests, ingests retransmission datagrams from the same socket, and merges packets before ITCH decoding. The 1,000-message loopback loss test recovered all sequences; a production Nasdaq endpoint/session is not configured.
 - Validate FRED initial-release timestamps against provider vintages. An opt-in integration test compares `output_type=4` observations with `output_type=1` values at each initial vintage date. Official docs describe date-only vintage semantics; UTC end-of-day is conservative. Run the live comparison after configuring `FRED_API_KEY`.
-- Verify SEC acceptance timestamps against original filing headers and run live ingestion; `SEC_USER_AGENT` is not configured.
+- Run live SEC ingestion and timestamp comparison with a filing header; `SEC_USER_AGENT` is not configured.
 - Verify S3 against AWS or a remote compatible store; no dedicated test bucket or credentials are configured.
 - ~~Decide whether to rewrite exposed paths in Git history.~~ Leave the scrubbed shared history unchanged; it contains local path context but no credentials, and rewriting would invalidate refs without retracting public copies.

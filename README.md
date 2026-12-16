@@ -83,7 +83,7 @@ To run the service in the foreground, start it separately; it keeps running unti
 
 ## Python Analytical Store (`marketdata`)
 
-A local, single-machine market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic. It includes point-in-time queries, split and optional dividend price adjustments, SEC company-facts ingestion, a current SEC listing resolver, and DuckDB/Parquet partition compaction. SEC acceptance timestamps still need reconciliation against original filing headers; FRED initial-release dates need comparison against provider vintages.
+A local, single-machine market data store for equities and macroeconomic series built on Python 3.12, DuckDB, Parquet, Polars, and Pydantic. It includes point-in-time queries, split and optional dividend price adjustments, SEC company-facts ingestion, a current SEC listing resolver, and DuckDB/Parquet partition compaction. SEC `filed_at` values now come from the accession-specific filing header; live SEC validation still needs an identifying user agent. FRED initial-release dates need comparison against provider vintages.
 
 ## Why Polars
 
@@ -162,16 +162,16 @@ uv run ruff check .
 5. **No silent drops**: Invalid rows during adapter parsing or `validate` checks are logged to `quality_log` with `table_name`, `rule_name`, `offending_key`, `reason`, and `logged_at`.
 6. **Idempotent ingestion**: Loaders deduplicate by primary key and perform transactional `DELETE + INSERT` upserts so rerunning the same load produces the same database state.
 
-SEC ingestion uses the public company ticker/exchange directory, company-facts API,
-and submissions API. Set `SEC_USER_AGENT` to an identifying application name and
-contact address. `resolve-securities` refreshes the full current directory and
-closes previously current SEC-derived mappings absent from that snapshot. SEC
-company facts require explicit metric-to-taxonomy mappings; specify units when a
-concept reports multiple units. Facts lacking an exact submission acceptance
-timestamp are logged and skipped. The adapter currently consumes the submissions
-API's `acceptanceDateTime` as provided; it has not yet been reconciled against
-original filing headers for live issuer samples. Generated `CIK...:TICKER`
-security IDs are local listing keys, not SEC-issued share-class identifiers.
+SEC ingestion uses the public company ticker/exchange directory, company-facts
+API, and each accession's original filing header. Set `SEC_USER_AGENT` to an
+identifying application name and contact address. `resolve-securities` refreshes
+the full current directory and closes previously current SEC-derived mappings
+absent from that snapshot. SEC company facts require explicit metric-to-taxonomy
+mappings; specify units when a concept reports multiple units. `filed_at` comes
+from the header's Eastern-time `ACCEPTANCE-DATETIME`, converted to UTC. Facts
+with missing or invalid header timestamps are logged and skipped. Generated
+`CIK...:TICKER` security IDs are local listing keys, not SEC-issued share-class
+identifiers.
 
 ## CSV Column Format
 

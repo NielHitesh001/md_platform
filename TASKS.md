@@ -3,7 +3,7 @@
 ## Active
 
 - [ ] **Run live FRED initial-release vintage comparison** - the opt-in test compares `output_type=4` rows with `output_type=1` point-in-time values at each returned vintage date; documentation confirms initial-release and date-only semantics.
-- [ ] **Audit SEC acceptance timestamps** - compare submissions API values against original filing headers before relying on them as exact point-in-time instants.
+- [ ] **Run live SEC timestamp audit** - adapter now derives `filed_at` from each filing's original header and converts Eastern time to UTC; run a live sample with `SEC_USER_AGENT`.
 - [ ] **Verify remote S3 transport** - run against a dedicated non-production bucket.
 - [ ] **Validate live Nasdaq replay** - configure an authorized session/re-request endpoint and verify real venue recovery.
 
@@ -23,5 +23,6 @@
 - [x] ~~Local SigV4 S3 transport verification against Moto~~ (2026-12-15)
 - [x] ~~Per-partition worker implementation and local migration regression~~ (2026-12-16)
 - [x] ~~Hosted Linux verification for partition workers and replay~~ (2026-12-16; GCC 13 strict build, regression/affinity/allocator suite, ASan, UBSan, TSan, clang-tidy, pytest, Ruff, and ShellCheck; [run 49621855308](https://github.com/NielHitesh001/md_platform/actions/runs/49621855308))
+- [x] ~~Use original SEC filing headers for exact acceptance timestamps~~ (header-based `filed_at`, Eastern-to-UTC conversion, and missing-header handling covered by adapter tests)
 - [x] ~~Closed-loop MoldUDP64 recovery with local UDP replay server~~ (2026-12-16; production venue check pending)
 - [x] ~~Decision to leave scrubbed local paths in shared Git history~~ (2026-12-15)
