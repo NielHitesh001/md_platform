@@ -169,7 +169,7 @@ This report records implementation state and verification boundaries. It does no
 - C++20 feed parsing, packet-ordered MoldUDP64 recovery, fixed-capacity rings, per-partition workers, runtime configuration, health/metrics endpoints, and signal-driven drain code are present in `cpp/`.
 - The regression runner discovers C++ test programs, exercises UDP and replay runtime profiles, and compiles `md_runtime_main.cpp`.
 - Python adapters, DuckDB/Parquet storage, point-in-time queries, and quality checks are present in `marketdata/`.
-- The runtime has a real S3-compatible SigV4 transport, but has only been tested against local Moto. AWS/remote credentials, AWS IAM policy, and real object-store behavior remain unverified.
+- The runtime has a real S3-compatible SigV4 transport tested against local Moto. AWS console object access passed a small upload/download probe in the private test bucket; the runtime's signed requests, AWS credential configuration, and IAM policy remain unverified.
 - File replay and configurable UDP MoldUDP64 re-request/response ingestion are implemented. Production venue connectivity still needs deployment configuration and validation.
 
 ## Historical evidence
