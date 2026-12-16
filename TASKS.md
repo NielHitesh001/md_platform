@@ -3,12 +3,12 @@
 ## Active
 
 - [ ] **Run live SEC timestamp audit** - adapter now derives `filed_at` from each filing's original header and converts Eastern time to UTC; run a live sample with `SEC_USER_AGENT`.
-- [ ] **Verify remote S3 transport** - run against a dedicated non-production bucket.
+- [ ] **Verify application S3 transport against AWS** - dedicated private bucket is ready; live libcurl SigV4 access still needs short-lived credentials or an authorized AWS execution environment.
 - [ ] **Validate live Nasdaq replay** - configure an authorized session/re-request endpoint and verify real venue recovery.
 
 ## Waiting On
 
-- [ ] **Remote object-store validation** - needs a non-production test bucket and credentials.
+- [ ] **Remote object-store validation** - AWS console upload/download round-trip passed for a 24-byte probe in the dedicated bucket; application credentials are still unavailable. CloudShell creation is pending account verification.
 - [ ] **Venue replay qualification** - the runtime is wired to UDP MoldUDP64 and passes loopback recovery; this deployment has no Nasdaq session, re-request endpoint, or network authorization configured.
 - [ ] **SEC live-ingestion validation** - needs SEC_USER_AGENT with an identifying app name and contact address.
 
